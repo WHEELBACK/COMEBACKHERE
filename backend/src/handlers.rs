@@ -129,14 +129,46 @@ fn compute_hash(seq: u64, action: &str, prev_hash: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// Error returned when the audit log mutex has been poisoned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditLogError;
+
+impl std::fmt::Display for AuditLogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("audit log lock poisoned")
+    }
+}
+
+impl std::error::Error for AuditLogError {}
+
 impl AuditLog {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Append an administrative audit record, chaining it to the previous one.
+    /// Fallibly append an administrative audit record, chaining it to the previous one.
+    ///
+    /// # Preconditions & Errors
+    /// Requires the internal mutex not to be poisoned; returns `Err(AuditLogError)`
+    /// instead of panicking if a prior thread panicked while holding the lock.
+    pub fn try_record(&self, action: &str) -> Result<AuditRecord, AuditLogError> {
+        let mut records = self.records.lock().map_err(|_| AuditLogError)?;
+        Ok(Self::push_record(&mut records, action))
+    }
+
+    /// Append an administrative audit record, recovering cleanly without panicking
+    /// if the internal mutex was previously poisoned.
+    ///
+    /// Prefer [`AuditLog::try_record`] when callers want an explicit error on lock poisoning.
     pub fn record(&self, action: &str) -> AuditRecord {
-        let mut records = self.records.lock().expect("audit log poisoned");
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::push_record(&mut records, action)
+    }
+
+    fn push_record(records: &mut Vec<AuditRecord>, action: &str) -> AuditRecord {
         let seq = records.len() as u64;
         let prev_hash = records
             .last()
@@ -153,9 +185,12 @@ impl AuditLog {
         record
     }
 
-    /// Verify the integrity of the full audit chain.
+    /// Verify the integrity of the full audit chain without panicking on a poisoned lock.
     pub fn verify(&self) -> Result<(), String> {
-        let records = self.records.lock().expect("audit log poisoned");
+        let records = self
+            .records
+            .lock()
+            .map_err(|_| "audit log lock poisoned".to_string())?;
         let mut expected_prev = "0".repeat(64);
         for (idx, record) in records.iter().enumerate() {
             if record.seq != idx as u64 {
@@ -710,5 +745,18 @@ mod tests {
         assert_eq!(redact_field("authorization", "Bearer abc"), "[REDACTED]");
         assert_eq!(redact_field("private_key", "S..."), "[REDACTED]");
         assert_eq!(redact_field("action", "pause_contract"), "pause_contract");
+    }
+
+    #[test]
+    fn audit_try_record_and_verify_handle_poisoned_lock() {
+        let log = AuditLog::new();
+        let clone = log.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = clone.records.lock().unwrap();
+            panic!("poison audit log mutex");
+        }));
+
+        assert_eq!(log.try_record("pause_contract").unwrap_err(), AuditLogError);
+        assert!(log.verify().is_err());
     }
 }
