@@ -553,7 +553,10 @@ mod tests {
             }],
             success: false,
         };
-        let json = serde_json::to_string(&out).unwrap();
+        let json = match serde_json::to_string(&out) {
+            Ok(serialized) => serialized,
+            Err(err) => panic!("CheckOutput serialization failed: {err}"),
+        };
         assert!(json.contains("\"webhook_checks\""));
         assert!(json.contains("\"horizon_checks\""));
         assert!(json.contains("\"success\":false"));

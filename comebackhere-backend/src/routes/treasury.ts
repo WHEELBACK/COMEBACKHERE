@@ -1,3 +1,30 @@
+/**
+ * @file Treasury settlement routes.
+ *
+ * @remarks
+ * Express `Request`/`Response` objects are the transport types used by the
+ * handlers in this module. Every mutating route is guarded by `requireAdmin`
+ * and schema validation; read routes only expose settlement records.
+ *
+ * Invariants exercised by the route and helper layers:
+ * - A settlement is executed at most once: helpers refuse anything that is not
+ *   `Pending`, and the mongo record is marked `Executed` only after the ledger
+ *   call returns a hash.
+ * - Treasury balance is checked before submission, and the balance cache is
+ *   invalidated after a successful execution.
+ * - When submission fails ambiguously, the on-chain settlement status and
+ *   treasury balance are re-read; an already-executed settlement is reported as
+ *   success and a decreased balance without an executed settlement is surfaced
+ *   as `EscrowBalanceMismatch` instead of being retried blindly.
+ * - Error payloads carry an HTTP `status` (400 validation, 409 state conflict,
+ *   422 insufficient balance, 503 configuration) and a human-readable message.
+ *
+ * Typical settlement sequence:
+ * 1. `GET /pending-settlements` to discover work.
+ * 2. `POST /simulate-settlement` to preview quorum and balance effects.
+ * 3. `POST /approve-settlement` until the approval weight reaches threshold.
+ * 4. `POST /execute-settlement` to submit the ledger call.
+ */
 import { Router, type Request, type Response } from "express"
 import { Keypair, nativeToScVal, Address } from "stellar-sdk"
 import {
@@ -26,6 +53,14 @@ const router = Router()
 
 // #212 — balance cache lives in lib/cache.ts so the treasury indexer can
 // invalidate it too; re-exported here for existing callers.
+/**
+ * Balance-cache accessors used by `/balances` and by the treasury indexer.
+ *
+ * @remarks
+ * Re-exported from `lib/cache` so existing callers keep their import path. The
+ * cache is intentionally short-lived (5 seconds) and is invalidated whenever a
+ * settlement changes the treasury balance.
+ */
 export { getBalanceCache, setBalanceCache, invalidateBalanceCache }
 
 /**
@@ -178,11 +213,26 @@ router.post("/approve-settlement", requireAdmin, validateBody(settlementIdSchema
   )
 }))
 
+/**
+ * Request body accepted by {@link executeSettlementWithBalanceCheck}.
+ *
+ * @property settlement_id Positive on-chain settlement identifier.
+ * @property token_contract Optional token contract to settle in; defaults to
+ * `USDC_CONTRACT_ID`. Must be a valid Soroban contract id.
+ */
 export interface ExecuteSettlementBody {
   settlement_id: number
   token_contract?: string
 }
 
+/**
+ * Injectable ledger dependencies for {@link executeSettlementWithBalanceCheck}.
+ *
+ * @remarks
+ * Production callers use the default implementation backed by `lib/soroban`.
+ * Tests override individual members to exercise failure and recovery paths
+ * without touching a live network.
+ */
 export interface SettlementExecutionDeps {
   getOnChainSettlement: typeof getOnChainSettlement
   getTokenBalance: typeof getTokenBalance
@@ -215,6 +265,26 @@ const defaultSettlementDeps: SettlementExecutionDeps = {
  *   a network error before the response arrived) we surface an
  *   EscrowBalanceMismatch error so the caller knows to reconcile rather than
  *   silently swallowing the failure.
+ *
+ * @param body Settlement to execute and optional token contract override.
+ * @param env Runtime configuration. `signerSecret` is used to derive the
+ *   source account and to sign the contract call; it is never returned.
+ * @param clientOverride Optional Soroban client for tests or connection reuse.
+ * @param deps Ledger operations, injectable for deterministic tests.
+ * @returns The submitted transaction hash, settlement id, the balance observed
+ *   before submission and the amount required by the settlement. `tx_hash` is
+ *   empty when the transaction landed on-chain despite a submission error.
+ * @throws Error with `status` 409 when the settlement is not pending, `422`
+ *   when the treasury balance is insufficient, and `409` with
+ *   `code: "ESCROW_BALANCE_MISMATCH"` when the balance moved without the
+ *   settlement being marked executed. Configuration errors propagate from
+ *   `requireEnv`.
+ * @remarks
+ * Preconditions: the caller is an authorized settlement operator (the HTTP
+ * route enforces `requireAdmin`), the settlement exists on-chain and is
+ * `Pending`, and the treasury holds at least `settlement.amount` of the token.
+ * The function performs no mongo writes; the route is responsible for marking
+ * the record executed and invalidating the balance cache.
  */
 export async function executeSettlementWithBalanceCheck(
   body: ExecuteSettlementBody,
@@ -465,10 +535,18 @@ router.post("/execute-settlement", requireAdmin, validateBody(executeSettlementS
   }
 }))
 
+/**
+ * Request body accepted by {@link simulateSettlement}.
+ *
+ * @property settlement_id Positive on-chain settlement identifier.
+ */
 export interface SimulateSettlementBody {
   settlement_id: number
 }
 
+/**
+ * Injectable simulation dependencies for {@link simulateSettlement}.
+ */
 export interface SimulateSettlementDeps {
   getSettlementSimulation: typeof getSettlementSimulation
 }
@@ -481,6 +559,18 @@ const defaultSimulateSettlementDeps: SimulateSettlementDeps = {
  * Previews whether `execute_settlement` would succeed for `settlement_id` right now
  * (quorum reached, treasury balance sufficient) without submitting or mutating any
  * on-chain state.
+ *
+ * @param body Settlement id to simulate.
+ * @param env Runtime configuration; `signerSecret` derives the source account.
+ * @param clientOverride Optional Soroban client (tests / connection reuse).
+ * @param deps Simulation operation, injectable for deterministic tests.
+ * @returns The on-chain status, whether execution would succeed, current
+ *   approval weight and threshold, settlement amount, treasury balance and the
+ *   projected balance after settlement, all as decimal strings to avoid
+ *   precision loss for i128 ledger values.
+ * @throws Soroban simulation errors (mapped to HTTP 422 by the route) and
+ *   configuration errors from `requireEnv`. This function never submits a
+ *   transaction and therefore has no side effects on the ledger or database.
  */
 export async function simulateSettlement(
   body: SimulateSettlementBody,

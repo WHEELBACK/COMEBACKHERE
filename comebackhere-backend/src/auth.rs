@@ -415,7 +415,7 @@ fn hash_password(password: &str) -> String {
     // A real implementation would use argon2/bcrypt. This keeps the module self-contained.
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in password.as_bytes() {
-        hash ^= *byte as u64;
+        hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{:016x}", hash)
@@ -526,7 +526,10 @@ mod tests {
     #[tokio::test]
     async fn login_succeeds_with_valid_credentials() {
         let service = AuthService::new(Arc::new(MockRepo::new()));
-        let resp = service.handle_login(login("alice", "secret")).await.unwrap();
+        let resp = match service.handle_login(login("alice", "secret")).await {
+            Ok(resp) => resp,
+            Err(err) => panic!("expected valid login to succeed: {err:?}"),
+        };
         assert_eq!(resp.user_id, "user:alice");
         assert!(!resp.token.is_empty());
     }
@@ -791,5 +794,13 @@ mod tests {
         assert_eq!(AppError::Database("x".into()).code(), "database_error");
         assert_eq!(AppError::Internal("x".into()).code(), "internal_error");
         assert_eq!(AppError::Overloaded("x".into()).code(), "overloaded");
+    }
+
+    #[test]
+    fn hash_password_handles_empty_and_high_byte_inputs() {
+        assert_eq!(hash_password(""), "cbf29ce484222325");
+        assert_eq!(hash_password("\0").len(), 16);
+        assert_eq!(hash_password("ümlaut-🔑").len(), 16);
+        assert_ne!(hash_password("\0"), hash_password("0"));
     }
 }

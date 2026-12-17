@@ -1,3 +1,18 @@
+/**
+ * @module App
+ *
+ * Root application shell for the ComebackHere Stellar/Soroban invoice console.
+ *
+ * @remarks
+ * - **Navigation & state:** Coordinates URL hash tab routing (`useHashTab`),
+ *   Freighter wallet connection & network mismatch detection (`useWallet`,
+ *   `NetworkMismatchBanner`), theme persistence (`useTheme`), and first-run
+ *   onboarding (`useOnboarding`).
+ * - **Authorization & failure handling:** Write tabs (create, pay, refund,
+ *   treasury, compliance, API keys) depend on an active wallet session; surface
+ *   `notReadyReason` and per-tab error banners rather than throwing unhandled
+ *   exceptions.
+ */
 import { useState, useCallback, useRef, useEffect } from "react"
 import { InvoicePayment } from "./components/InvoicePayment"
 import { RefundRequest } from "./components/RefundRequest"

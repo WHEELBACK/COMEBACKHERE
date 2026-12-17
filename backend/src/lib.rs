@@ -209,6 +209,23 @@ pub struct AuditRecord {
     pub hash: String,
 }
 
+/// Error returned when an [`AuditLog`] operation cannot acquire its internal lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditLogError {
+    /// Another thread panicked while holding the audit log mutex.
+    LockPoisoned,
+}
+
+impl std::fmt::Display for AuditLogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuditLogError::LockPoisoned => write!(f, "audit log mutex poisoned"),
+        }
+    }
+}
+
+impl std::error::Error for AuditLogError {}
+
 /// Append-only, hash-chained audit log.
 ///
 /// Each record commits to the previous record's hash, so any silent
@@ -245,8 +262,21 @@ impl AuditLog {
     }
 
     /// Append an audit record, chaining it to the current tail.
-    pub fn record(&self, action: &str, actor: &str, detail: &str) -> AuditRecord {
-        let mut records = self.records.lock().expect("audit log poisoned");
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuditLogError::LockPoisoned`] if the internal mutex has been
+    /// poisoned by a prior panic on another thread, instead of panicking at runtime.
+    pub fn record(
+        &self,
+        action: &str,
+        actor: &str,
+        detail: &str,
+    ) -> Result<AuditRecord, AuditLogError> {
+        let mut records = self
+            .records
+            .lock()
+            .map_err(|_| AuditLogError::LockPoisoned)?;
         let seq = records.len() as u64;
         let prev_hash = records.last().map(|r| r.hash.clone()).unwrap_or_default();
         let hash = Self::digest(seq, action, actor, detail, &prev_hash);
@@ -259,12 +289,15 @@ impl AuditLog {
             hash,
         };
         records.push(rec.clone());
-        rec
+        Ok(rec)
     }
 
-    /// Verify the whole chain. Returns `Err` describing the first break.
+    /// Verify the whole chain. Returns `Err` describing the first break or lock poisoning.
     pub fn verify(&self) -> Result<(), String> {
-        let records = self.records.lock().expect("audit log poisoned");
+        let records = self
+            .records
+            .lock()
+            .map_err(|_| AuditLogError::LockPoisoned.to_string())?;
         let mut prev_hash = String::new();
         for (i, rec) in records.iter().enumerate() {
             if rec.seq != i as u64 {
@@ -282,8 +315,12 @@ impl AuditLog {
         Ok(())
     }
 
+    /// Returns the number of recorded entries without panicking if the mutex is poisoned.
     pub fn len(&self) -> usize {
-        self.records.lock().expect("audit log poisoned").len()
+        self.records
+            .lock()
+            .map(|r| r.len())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -568,6 +605,27 @@ mod tests {
         assert!(sub.wants(InvoiceLifecycleEvent::Created));
         assert!(sub.wants(InvoiceLifecycleEvent::Paid));
         assert!(!sub.wants(InvoiceLifecycleEvent::Refunded));
+    }
 
+    #[test]
+    fn audit_log_records_and_handles_poisoned_lock_gracefully() {
+        let log = std::sync::Arc::new(AuditLog::new());
+        let rec = log.record("create", "admin", "ok").expect("healthy lock should succeed");
+        assert_eq!(rec.seq, 0);
+        assert!(log.verify().is_ok());
+
+        let poisoned = std::sync::Arc::clone(&log);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.records.lock().unwrap();
+            panic!("simulate panic while holding audit log mutex");
+        })
+        .join();
+
+        assert_eq!(
+            log.record("after_panic", "admin", "fail"),
+            Err(AuditLogError::LockPoisoned)
+        );
+        assert!(log.verify().is_err());
+        assert_eq!(log.len(), 1);
     }
 }

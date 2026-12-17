@@ -1,3 +1,17 @@
+/**
+ * @module ApiKeyManagement
+ *
+ * Merchant API key lifecycle management panel (list, create, rotate, revoke).
+ *
+ * @remarks
+ * - **Authorization:** Requires a connected `merchantAddress` (or optional
+ *   administrator key override for privileged operations).
+ * - **Security invariant:** Newly created or rotated plaintext secrets are
+ *   held strictly in transient component state and displayed once; they are
+ *   never persisted to browser storage.
+ * - **Error semantics:** Surfaces `ApiError` messages from backend calls and
+ *   resets list state when `merchantAddress` disconnects.
+ */
 import { useState, useEffect, useCallback } from "react"
 import {
   listMerchantApiKeys,
@@ -31,6 +45,13 @@ function shortenKeyId(id: string): string {
   return `${id.slice(0, 8)}...${id.slice(-6)}`
 }
 
+/**
+ * Renders the merchant API key management UI for creating, rotating, and
+ * revoking API credentials.
+ *
+ * @param props - Component props containing the active `merchantAddress`.
+ * @returns API key management section, or a disconnected prompt when `merchantAddress` is null.
+ */
 export function ApiKeyManagement({ merchantAddress }: ApiKeyManagementProps) {
   const [keys, setKeys] = useState<MerchantApiKeyMetadata[]>([])
   const [loading, setLoading] = useState(false)

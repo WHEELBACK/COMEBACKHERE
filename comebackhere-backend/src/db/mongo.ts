@@ -1,3 +1,20 @@
+/**
+ * @module db/mongo
+ *
+ * MongoDB connection lifecycle, collection accessors, and schema contracts for
+ * ComebackHere backend persistence (invoices, API keys, webhooks, settlements,
+ * compliance audits, and Soroban event indexer state).
+ *
+ * @remarks
+ * - **Preconditions:** `MONGODB_URI` (or default local URI) must be reachable
+ *   before collection queries execute; callers must invoke `connectMongo()`
+ *   prior to accessing typed collection helpers.
+ * - **State invariants:** `InvoiceEventRecord.event_id` is unique to ensure
+ *   idempotent ledger-event replay; `MerchantApiKeyRecord` stores only hashed
+ *   API keys (`key_hash`), never plaintext secrets.
+ * - **Error semantics:** Connection failures surface `MongoServerSelectionError`
+ *   or typed driver errors so upstream HTTP routes can return `503`/`500`.
+ */
 import { MongoClient, type Db, type Collection, MongoServerSelectionError } from "mongodb"
 import { logger } from "../lib/logger.js"
 

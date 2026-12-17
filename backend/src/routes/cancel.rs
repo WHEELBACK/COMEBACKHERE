@@ -1,3 +1,26 @@
+//! Invoice cancellation HTTP route handler (`POST /invoices/{id}/cancel`).
+//!
+//! # Authorization & Preconditions
+//! - Callers must submit a valid 56-character Stellar public key (`G...` base32)
+//!   identifying the invoice merchant and a non-empty base64-encoded signed XDR
+//!   envelope (`<= 20,000` bytes).
+//! - An optional `Idempotency-Key` header deduplicates retries for the same
+//!   `(route, invoice_id, key)` tuple; reusing a key with a different payload
+//!   returns `422 Unprocessable Entity`.
+//!
+//! # State Invariants & Error Semantics
+//! - `200 OK`: Invoice cancelled on-chain and cached for idempotent replay.
+//! - `403 Forbidden`: Authenticated merchant does not own the invoice.
+//! - `404 Not Found`: Invoice ID does not exist.
+//! - `422 Unprocessable Entity`: Invalid merchant key, malformed XDR, or
+//!   idempotency key payload mismatch.
+//! - `500 Internal Server Error`: Upstream Soroban RPC or persistence error.
+//!
+//! # Sequence Overview
+//! 1. Validate `merchant` key format and `signed_xdr` base64/size bounds.
+//! 2. Check `Idempotency-Key` cache and verify payload hash equality.
+//! 3. Submit cancellation via `AppState::client` and record audit/webhook events.
+
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -10,7 +33,11 @@ use crate::idempotency::IdempotencyStore;
 use crate::types::{CancelRequest, ErrorResponse};
 use crate::AppState;
 
-/// Validate that the input is a valid Stellar public key (G-prefixed, 56 chars, base32).
+/// Validate that `key` is a Stellar StrKey public key (`G`-prefixed, 56 chars,
+/// uppercase RFC 4648 base32 alphabet `A-Z`, `2-7`).
+///
+/// # Errors
+/// Returns `Err(String)` when the prefix, length, or character set is invalid.
 fn validate_stellar_pubkey(key: &str) -> Result<(), String> {
     if !key.starts_with('G') || key.len() != 56 {
         return Err("Invalid Stellar public key format".to_string());
@@ -26,7 +53,12 @@ fn validate_stellar_pubkey(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate XDR signature (base64 format, reasonable length bounds).
+/// Validate a base64-encoded signed Stellar transaction XDR envelope.
+///
+/// # Preconditions & Errors
+/// - Must not be empty after trimming whitespace.
+/// - Must decode cleanly as standard base64.
+/// - Must not exceed `20_000` characters to guard against oversized payloads.
 fn validate_signed_xdr(xdr: &str) -> Result<(), String> {
     let trimmed = xdr.trim();
     if trimmed.is_empty() {
@@ -46,6 +78,19 @@ fn validate_signed_xdr(xdr: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Cancel an unpaid invoice on-chain (`POST /invoices/{id}/cancel`).
+///
+/// # Arguments
+/// - `state`: Shared [`AppState`] containing the Soroban client and idempotency store.
+/// - `id`: Target numeric invoice identifier from the URL path.
+/// - `headers`: Request headers; honours optional `Idempotency-Key`.
+/// - `body`: Validated [`CancelRequest`] containing `merchant` and `signed_xdr`.
+///
+/// # Authorization & Errors
+/// Validates merchant key format and signed XDR before touching the Soroban
+/// client. Returns `422` on validation or idempotency mismatch, `403` when the
+/// merchant is unauthorized, `404` when the invoice is missing, and `500` on
+/// unexpected upstream failures.
 #[utoipa::path(
     post,
     path = "/invoices/{id}/cancel",

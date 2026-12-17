@@ -41,23 +41,66 @@ interface WizardState {
 
 const STORAGE_KEY = "comebackhere_onboarding_state";
 
-function loadState(): WizardState {
+const DEFAULT_WIZARD_STATE: WizardState = {
+  currentStep: 0,
+  walletAddress: "",
+  verified: false,
+  invoiceAmount: "",
+  invoiceRecipient: "",
+  invoiceCreated: false,
+};
+
+function isValidWizardState(value: unknown): value is WizardState {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.currentStep === "number" &&
+    Number.isInteger(obj.currentStep) &&
+    obj.currentStep >= 0 &&
+    obj.currentStep < STEPS.length &&
+    typeof obj.walletAddress === "string" &&
+    typeof obj.verified === "boolean" &&
+    typeof obj.invoiceAmount === "string" &&
+    typeof obj.invoiceRecipient === "string" &&
+    typeof obj.invoiceCreated === "boolean"
+  );
+}
+
+export function parseWizardState(raw: string | null): WizardState | null {
+  if (!raw) return null;
+  let parsed: unknown;
   try {
-    const stored = localStorage.getItem(STORAGE_KEY);
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    console.warn("OnboardingWizard: corrupted JSON in storage, resetting.", e);
+    return null;
+  }
+  if (!isValidWizardState(parsed)) {
+    console.warn("OnboardingWizard: unexpected wizard state shape in storage, resetting.");
+    return null;
+  }
+  return parsed;
+}
+
+function loadState(): WizardState {
+  if (typeof window === "undefined") {
+    return { ...DEFAULT_WIZARD_STATE };
+  }
+  try {
+    const stored = window.localStorage.getItem(STORAGE_KEY);
     if (stored) {
-      return JSON.parse(stored);
+      const parsed = parseWizardState(stored);
+      if (parsed) {
+        return parsed;
+      }
+      window.localStorage.removeItem(STORAGE_KEY);
     }
   } catch (e) {
     console.error("Failed to load wizard state:", e);
   }
-  return {
-    currentStep: 0,
-    walletAddress: "",
-    verified: false,
-    invoiceAmount: "",
-    invoiceRecipient: "",
-    invoiceCreated: false,
-  };
+  return { ...DEFAULT_WIZARD_STATE };
 }
 
 function saveState(state: WizardState) {

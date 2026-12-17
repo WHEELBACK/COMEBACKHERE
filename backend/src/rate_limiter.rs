@@ -111,9 +111,44 @@ impl Bucket {
 
 // ─── Shared state ───────────────────────────────────────────────────────────
 
+/// Error returned when the rate limiter's internal mutex has been poisoned by a
+/// panicked thread while holding the lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitLockError;
+
+impl std::fmt::Display for RateLimitLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("rate limiter lock poisoned")
+    }
+}
+
+impl std::error::Error for RateLimitLockError {}
+
 /// Opaque handle to the shared per-IP bucket store.
 #[derive(Debug, Clone)]
 pub struct RateLimiterStore(Arc<Mutex<HashMap<String, Bucket>>>);
+
+impl RateLimiterStore {
+    /// Acquires the internal bucket-map lock, purges expired entries for `ip`,
+    /// and records the current request timestamp.
+    ///
+    /// # Preconditions & Errors
+    /// Requires the backing `Mutex` to be unpoisoned. Returns
+    /// `Err(RateLimitLockError)` instead of panicking if a prior thread
+    /// panicked while holding the lock.
+    pub fn try_check_and_record(
+        &self,
+        ip: String,
+        now: Instant,
+        window: Duration,
+        max_requests: u64,
+    ) -> Result<(bool, u64, u64), RateLimitLockError> {
+        let mut store = self.0.lock().map_err(|_| RateLimitLockError)?;
+        let bucket = store.entry(ip).or_insert_with(Bucket::new);
+        let (ok, rem, retry) = bucket.check_and_record(now, window, max_requests);
+        Ok((ok, rem, retry.as_secs().max(1)))
+    }
+}
 
 pub fn new_store() -> RateLimiterStore {
     RateLimiterStore(Arc::new(Mutex::new(HashMap::new())))
@@ -190,18 +225,17 @@ where
 
         let now = Instant::now();
         let config = self.config;
-        let allowed;
-        let retry_after_secs;
-        let remaining;
-
-        {
-            let mut store = self.store.0.lock().expect("rate limiter lock poisoned");
-            let bucket = store.entry(ip).or_insert_with(Bucket::new);
-            let (ok, rem, retry) = bucket.check_and_record(now, config.window, config.max_requests);
-            allowed = ok;
-            remaining = rem;
-            retry_after_secs = retry.as_secs().max(1);
-        }
+        let (allowed, remaining, retry_after_secs) = match self.store.try_check_and_record(
+            ip,
+            now,
+            config.window,
+            config.max_requests,
+        ) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                return Box::pin(async move { Ok(build_rate_limit_unavailable_response()) });
+            }
+        };
 
         // Compute the Unix timestamp when the current window resets.
         // We use wall-clock time so the header value is a real Unix timestamp.
@@ -299,6 +333,13 @@ fn build_rate_limit_response(retry_after_secs: u64, limit: u64, reset: u64) -> R
         .into_response();
     inject_rate_limit_headers(response.headers_mut(), limit, 0, reset);
     response
+}
+
+fn build_rate_limit_unavailable_response() -> Response<Body> {
+    let body = json!({
+        "error": "Rate limiter temporarily unavailable.",
+    });
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
@@ -848,5 +889,39 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             "request after window expires should be allowed"
         );
+    }
+
+    #[test]
+    fn test_try_check_and_record_returns_err_when_lock_poisoned() {
+        let store = new_store();
+        let store_clone = store.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = store_clone.0.lock().unwrap();
+            panic!("simulate panic while holding rate limiter mutex");
+        }));
+
+        let err = store
+            .try_check_and_record("127.0.0.1".to_string(), Instant::now(), Duration::from_secs(60), 10)
+            .expect_err("poisoned lock should return typed error instead of panicking");
+        assert_eq!(err, RateLimitLockError);
+    }
+
+    #[tokio::test]
+    async fn test_middleware_returns_503_when_lock_poisoned() {
+        let store = new_store();
+        let store_clone = store.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = store_clone.0.lock().unwrap();
+            panic!("simulate panic while holding rate limiter mutex");
+        }));
+
+        let layer = RateLimiterLayer::new(store, RateLimitConfig::default());
+        let app = Router::new()
+            .route("/ping", get(|| async { "pong" }))
+            .layer(layer);
+        let server = TestServer::new(app).expect("test server should start");
+
+        let resp = server.get("/ping").await;
+        assert_eq!(resp.status_code(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

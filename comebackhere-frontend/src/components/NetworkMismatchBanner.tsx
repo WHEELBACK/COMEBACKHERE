@@ -4,11 +4,61 @@ import "./NetworkMismatchBanner.css"
 
 const DISMISS_STORAGE_KEY = "comebackhere-network-mismatch-dismissed"
 
-function getDismissedState(): boolean {
+let inMemoryDismissed = false
+
+function getSafeLocalStorage(): Storage | null {
+  if (typeof window === "undefined") {
+    return null
+  }
   try {
-    return window.localStorage.getItem(DISMISS_STORAGE_KEY) === "true"
+    return window.localStorage ?? null
   } catch {
-    return false
+    return null
+  }
+}
+
+export function parseDismissedValue(raw: string | null): boolean {
+  return raw === "true"
+}
+
+export function getDismissedState(): boolean {
+  const storage = getSafeLocalStorage()
+  if (!storage) {
+    return inMemoryDismissed
+  }
+  try {
+    const raw = storage.getItem(DISMISS_STORAGE_KEY)
+    if (raw !== null && raw !== "true" && raw !== "false") {
+      try {
+        storage.removeItem(DISMISS_STORAGE_KEY)
+      } catch {
+        // ignore cleanup failure
+      }
+      inMemoryDismissed = false
+      return false
+    }
+    const parsed = parseDismissedValue(raw)
+    inMemoryDismissed = parsed
+    return parsed
+  } catch {
+    return inMemoryDismissed
+  }
+}
+
+export function setDismissedState(value: boolean): void {
+  inMemoryDismissed = value
+  const storage = getSafeLocalStorage()
+  if (!storage) {
+    return
+  }
+  try {
+    if (value) {
+      storage.setItem(DISMISS_STORAGE_KEY, "true")
+    } else {
+      storage.removeItem(DISMISS_STORAGE_KEY)
+    }
+  } catch {
+    // Degrade gracefully on SecurityError / QuotaExceededError using in-memory fallback.
   }
 }
 
@@ -35,11 +85,7 @@ export default function NetworkMismatchBanner({
   // again if the wallet later drifts onto the wrong network.
   useEffect(() => {
     if (!hasNetworkMismatch) {
-      try {
-        window.localStorage.removeItem(DISMISS_STORAGE_KEY)
-      } catch {
-        // ignore storage errors
-      }
+      setDismissedState(false)
       setDismissed(false)
     }
   }, [hasNetworkMismatch])
@@ -49,11 +95,7 @@ export default function NetworkMismatchBanner({
   }
 
   function handleDismiss() {
-    try {
-      window.localStorage.setItem(DISMISS_STORAGE_KEY, "true")
-    } catch {
-      // ignore storage errors
-    }
+    setDismissedState(true)
     setDismissed(true)
   }
 

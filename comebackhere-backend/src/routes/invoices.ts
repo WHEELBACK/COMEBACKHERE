@@ -235,22 +235,59 @@ export function encodeInvoiceCursor(invoice: Pick<InvoiceRecord, "created_at" | 
   return Buffer.from(JSON.stringify({ createdAt, invoiceId: invoice.invoice_id })).toString("base64url")
 }
 
-export function decodeInvoiceCursor(cursor: string): InvoiceCursor {
+export function parseInvoiceCursorPayload(raw: string): InvoiceCursor | null {
+  let parsed: unknown
   try {
-    const decoded = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as Partial<InvoiceCursor>
-    if (
-      !Number.isSafeInteger(decoded.createdAt) ||
-      decoded.createdAt! < 0 ||
-      Number.isNaN(new Date(decoded.createdAt!).getTime()) ||
-      typeof decoded.invoiceId !== "string" ||
-      !decoded.invoiceId
-    ) {
-      throw new Error("invalid cursor payload")
-    }
-    return { createdAt: decoded.createdAt!, invoiceId: decoded.invoiceId }
+    parsed = JSON.parse(raw)
+  } catch (err) {
+    console.warn("invoices: malformed cursor JSON payload", {
+      error: err instanceof Error ? err.message : String(err),
+    })
+    return null
+  }
+
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    console.warn("invoices: cursor payload must be a JSON object")
+    return null
+  }
+
+  const record = parsed as Record<string, unknown>
+  const allowedKeys = new Set(["createdAt", "invoiceId"])
+  const unexpectedKeys = Object.keys(record).filter((k) => !allowedKeys.has(k))
+  if (unexpectedKeys.length > 0) {
+    console.warn("invoices: cursor payload contains unexpected keys", { unexpectedKeys })
+    return null
+  }
+
+  const { createdAt, invoiceId } = record
+  if (
+    typeof createdAt !== "number" ||
+    !Number.isSafeInteger(createdAt) ||
+    createdAt < 0 ||
+    Number.isNaN(new Date(createdAt).getTime()) ||
+    typeof invoiceId !== "string" ||
+    invoiceId.trim().length === 0
+  ) {
+    console.warn("invoices: cursor payload failed schema validation")
+    return null
+  }
+
+  return { createdAt, invoiceId }
+}
+
+export function decodeInvoiceCursor(cursor: string): InvoiceCursor {
+  let raw: string
+  try {
+    raw = Buffer.from(cursor, "base64url").toString("utf8")
   } catch {
     throw Object.assign(new Error("cursor is invalid"), { status: 400 })
   }
+
+  const validated = parseInvoiceCursorPayload(raw)
+  if (!validated) {
+    throw Object.assign(new Error("cursor is invalid"), { status: 400 })
+  }
+  return validated
 }
 
 // ---------------------------------------------------------------------------

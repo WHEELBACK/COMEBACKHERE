@@ -40,11 +40,12 @@ const MAX_TOTAL_BACKOFF_MS: u64 = 30_000;
 fn is_transient(err: &anyhow::Error) -> bool {
     let msg = err.to_string();
 
-    // Never retry contract-level or application-logic errors.
+    // Never retry contract-level, client-initialization, or application-logic errors.
     if msg.contains("NOT_FOUND")
         || msg.contains("UNAUTHORIZED")
         || msg.contains("NOT_PAID")
         || msg.contains("Empty RPC result")
+        || msg.contains("Soroban HTTP client unavailable")
     {
         return false;
     }
@@ -157,7 +158,7 @@ pub struct SorobanClient {
     pub rpc_url: String,
     pub contract_id: String,
     pub horizon_url: String,
-    http: Client,
+    http: std::result::Result<Client, String>,
     /// Ordered fallback RPC endpoints (issue #970).
     ///
     /// The primary endpoint is always tried first; fallbacks are only used when
@@ -166,17 +167,63 @@ pub struct SorobanClient {
 }
 
 impl SorobanClient {
+    /// Construct a `SorobanClient`, returning an error if the underlying TLS/HTTP
+    /// client fails to initialize.
+    ///
+    /// # Preconditions & Errors
+    /// Requires the system TLS backend to initialize successfully. Returns `Err`
+    /// if `reqwest::ClientBuilder::build` fails instead of panicking.
+    pub fn try_new(rpc_url: String, contract_id: String, horizon_url: String) -> Result<Self> {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|err| anyhow!("failed to build Soroban HTTP client: {err}"))?;
+
+        Ok(Self {
+            rpc_url,
+            contract_id,
+            horizon_url,
+            http: Ok(http),
+            fallback_urls: Vec::new(),
+        })
+    }
+
+    /// Construct a `SorobanClient` without panicking if HTTP client
+    /// initialization fails.
+    ///
+    /// Prefer [`SorobanClient::try_new`] when initialization errors should be
+    /// handled eagerly. If `reqwest::ClientBuilder::build` fails, the failure
+    /// is preserved and returned as a typed `Err` on subsequent RPC/Horizon calls.
     pub fn new(rpc_url: String, contract_id: String, horizon_url: String) -> Self {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|err| err.to_string());
+
         Self {
             rpc_url,
             contract_id,
             horizon_url,
-            http: Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .expect("reqwest client should be created"),
+            http,
             fallback_urls: Vec::new(),
         }
+    }
+
+    /// Build a client with an ordered list of fallback RPC endpoints, returning
+    /// an error if the underlying HTTP client fails to initialize.
+    pub fn try_with_fallbacks(
+        rpc_url: String,
+        fallback_urls: Vec<String>,
+        contract_id: String,
+        horizon_url: String,
+    ) -> Result<Self> {
+        let mut client = Self::try_new(rpc_url, contract_id, horizon_url)?;
+        client.fallback_urls = fallback_urls
+            .into_iter()
+            .map(|url| url.trim().to_string())
+            .filter(|url| !url.is_empty())
+            .collect();
+        Ok(client)
     }
 
     /// Build a client with an ordered list of fallback RPC endpoints.
@@ -199,6 +246,12 @@ impl SorobanClient {
             .filter(|url| !url.is_empty())
             .collect();
         client
+    }
+
+    fn http_client(&self) -> Result<&Client> {
+        self.http
+            .as_ref()
+            .map_err(|err| anyhow!("Soroban HTTP client unavailable: {err}"))
     }
 
     /// The ordered list of endpoints used for RPC calls: primary first, then
@@ -244,8 +297,8 @@ impl SorobanClient {
     /// POST to a single Soroban RPC endpoint (wrapped with retry).
     async fn rpc_post_to(&self, endpoint: &str, req: &RpcRequest) -> Result<RpcResponse> {
         let response = with_retry(|| async {
-            let http_resp = self
-                .http
+            let client = self.http_client()?;
+            let http_resp = client
                 .post(endpoint)
                 .json(&req)
                 .send()
@@ -348,7 +401,8 @@ impl SorobanClient {
         let health_url = format!("{}/health", self.horizon_url.trim_end_matches('/'));
 
         with_retry(|| async {
-            let response = self.http.get(&health_url).send().await?;
+            let client = self.http_client()?;
+            let response = client.get(&health_url).send().await?;
 
             if response.status().is_server_error() {
                 let status = response.status();
@@ -915,5 +969,36 @@ mod tests {
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("NOT_FOUND"), "unexpected error: {msg}");
+    }
+
+    /// Unavailable HTTP client surfaces a non-transient error instead of panicking.
+    #[tokio::test]
+    async fn unavailable_http_client_returns_typed_error_without_panicking() {
+        let client = SorobanClient {
+            rpc_url: "http://127.0.0.1:0/soroban/rpc".to_string(),
+            contract_id: "CONTRACT_ID".to_string(),
+            horizon_url: "http://127.0.0.1:0".to_string(),
+            http: Err("simulated TLS init failure".to_string()),
+            fallback_urls: Vec::new(),
+        };
+
+        let rpc_err = client
+            .check_rpc_health()
+            .await
+            .expect_err("expected RPC health check to fail gracefully");
+        assert!(
+            rpc_err.to_string().contains("Soroban HTTP client unavailable"),
+            "unexpected error: {rpc_err}"
+        );
+        assert!(!is_transient(&rpc_err));
+
+        let horizon_err = client
+            .check_horizon_health()
+            .await
+            .expect_err("expected Horizon health check to fail gracefully");
+        assert!(
+            horizon_err.to_string().contains("Soroban HTTP client unavailable"),
+            "unexpected error: {horizon_err}"
+        );
     }
 }

@@ -771,7 +771,10 @@ mod tests {
         let encoded = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
         let result = decode_stellar_pubkey(encoded);
         assert!(result.is_ok());
-        let key = result.unwrap();
+        let key = match result {
+            Ok(key) => key,
+            Err(err) => panic!("expected valid test Stellar key to decode: {err:?}"),
+        };
         assert_eq!(key, [0u8; 32]);
     }
 

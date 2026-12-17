@@ -41,13 +41,45 @@ export async function cacheReleaseLock(key: string): Promise<void> {
   await cacheDelete(key)
 }
 
-export async function cacheGet<T>(key: string): Promise<T | null> {
+export function safeParseCacheValue<T>(
+  raw: string,
+  validator?: (value: unknown) => value is T,
+): T | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (err) {
+    logger.warn({ err }, "Failed to parse cached JSON payload")
+    return null
+  }
+  if (parsed === null || parsed === undefined) {
+    return null
+  }
+  if (validator && !validator(parsed)) {
+    logger.warn("Cached JSON payload failed runtime schema validation")
+    return null
+  }
+  return parsed as T
+}
+
+export async function cacheGet<T>(
+  key: string,
+  validator?: (value: unknown) => value is T,
+): Promise<T | null> {
   const redis = getRedis()
   if (!redis) return null
   try {
     const raw = await redis.get(key)
-    return raw ? (JSON.parse(raw) as T) : null
-  } catch {
+    if (!raw) return null
+    const parsed = safeParseCacheValue<T>(raw, validator)
+    if (parsed === null) {
+      logger.warn({ key }, "Evicting corrupted or invalid cache entry")
+      await redis.del(key).catch(() => {})
+      return null
+    }
+    return parsed
+  } catch (err) {
+    logger.warn({ key, err }, "Redis cache read failed")
     return null
   }
 }

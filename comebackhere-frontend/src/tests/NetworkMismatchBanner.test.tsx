@@ -172,5 +172,45 @@ describe("NetworkMismatchBanner", () => {
 
       expect(screen.getByRole("alert")).toBeInTheDocument();
     });
+
+    it("degrades gracefully with in-memory fallback when localStorage throws", () => {
+      const getSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+        throw new DOMException("Blocked", "SecurityError");
+      });
+      const setSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      });
+      const removeSpy = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+        throw new DOMException("Blocked", "SecurityError");
+      });
+
+      mockUseNetwork.mockReturnValue(mismatchedNetworkState());
+      const { unmount } = render(<NetworkMismatchBanner walletPassphrase={null} connected />);
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: /dismiss network mismatch banner/i })
+      );
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      unmount();
+
+      // In-memory fallback persists across remount even when localStorage throws.
+      const { container } = render(<NetworkMismatchBanner walletPassphrase={null} connected />);
+      expect(container.firstChild).toBeNull();
+
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+      removeSpy.mockRestore();
+    });
+
+    it("ignores invalid serialized storage values and resets them", () => {
+      localStorage.setItem(DISMISS_STORAGE_KEY, "corrupted-value");
+      mockUseNetwork.mockReturnValue(mismatchedNetworkState());
+
+      render(<NetworkMismatchBanner walletPassphrase={null} connected />);
+
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+      expect(localStorage.getItem(DISMISS_STORAGE_KEY)).toBeNull();
+    });
   });
 });

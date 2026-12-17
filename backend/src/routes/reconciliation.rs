@@ -6,9 +6,8 @@
 //! review; records are never destructively deleted.
 
 use axum::{extract::State, response::IntoResponse, Json};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use chrono::{DateTime, Utc};
-use std::collections::HashMap;
 
 use crate::AppState;
 
@@ -82,6 +81,16 @@ pub struct ReconciliationReport {
 /// 5. Returns a comprehensive report with resolution summary.
 ///
 /// Records are never deleted; critical errors are flagged for review.
+#[utoipa::path(
+    post,
+    path = "/admin/reconcile",
+    responses(
+        (status = 200, description = "Reconciliation report", body = serde_json::Value),
+        (status = 500, description = "Failed to fetch invoices", body = serde_json::Value),
+        (status = 503, description = "Ledger checkpoint unavailable", body = serde_json::Value)
+    ),
+    tag = "admin"
+)]
 pub async fn run_reconciliation(State(state): State<AppState>) -> impl IntoResponse {
     let start_time = Utc::now();
 
@@ -202,7 +211,7 @@ pub async fn run_reconciliation(State(state): State<AppState>) -> impl IntoRespo
 
 /// Fetch the current ledger checkpoint from Soroban RPC.
 /// Returns the ledger sequence number or an error if unavailable.
-async fn fetch_ledger_checkpoint(state: &AppState) -> Result<u32, Box<dyn std::error::Error>> {
+async fn fetch_ledger_checkpoint(_state: &AppState) -> Result<u32, Box<dyn std::error::Error>> {
     // Placeholder: In a real implementation, this would query the Soroban RPC
     // or a contract endpoint to get the latest ledger checkpoint.
     // For now, return a dummy value.
@@ -233,4 +242,153 @@ async fn reconcile_single_invoice(
     // 4. Return a discrepancy if a mismatch is found.
     let _invoice_id = invoice.get("invoice_id");
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::StatusCode;
+
+    fn test_state() -> AppState {
+        AppState::new(
+            "http://127.0.0.1:19999/soroban/rpc".to_string(),
+            "CONTRACT_ID".to_string(),
+            "http://127.0.0.1:19999".to_string(),
+        )
+    }
+
+    #[test]
+    fn status_mismatch_builds_updated_discrepancy() {
+        let discrepancy = ReconciliationDiscrepancy::status_mismatch(42, "Pending", "Paid");
+        assert_eq!(discrepancy.invoice_id, 42);
+        assert_eq!(discrepancy.discrepancy_type, "status_mismatch");
+        assert_eq!(discrepancy.expected, "Pending");
+        assert_eq!(discrepancy.actual, "Paid");
+        assert_eq!(discrepancy.resolution, "updated");
+    }
+
+    #[test]
+    fn status_mismatch_handles_boundary_inputs() {
+        let zero = ReconciliationDiscrepancy::status_mismatch(0, "", "");
+        assert_eq!(zero.invoice_id, 0);
+        assert_eq!(zero.expected, "");
+        assert_eq!(zero.actual, "");
+        assert_eq!(zero.resolution, "updated");
+
+        let max = ReconciliationDiscrepancy::status_mismatch(u64::MAX, "Expired", "Released");
+        assert_eq!(max.invoice_id, u64::MAX);
+        assert_eq!(max.expected, "Expired");
+        assert_eq!(max.actual, "Released");
+    }
+
+    #[test]
+    fn amount_mismatch_builds_flagged_discrepancy() {
+        let discrepancy = ReconciliationDiscrepancy::amount_mismatch(7, 1_000_000, 999_999);
+        assert_eq!(discrepancy.invoice_id, 7);
+        assert_eq!(discrepancy.discrepancy_type, "amount_mismatch");
+        assert_eq!(discrepancy.expected, "1000000");
+        assert_eq!(discrepancy.actual, "999999");
+        assert_eq!(discrepancy.resolution, "flagged_for_review");
+    }
+
+    #[test]
+    fn amount_mismatch_handles_boundary_inputs() {
+        let zero = ReconciliationDiscrepancy::amount_mismatch(0, 0, 0);
+        assert_eq!(zero.invoice_id, 0);
+        assert_eq!(zero.expected, "0");
+        assert_eq!(zero.actual, "0");
+        assert_eq!(zero.resolution, "flagged_for_review");
+
+        let max = ReconciliationDiscrepancy::amount_mismatch(u64::MAX, u64::MAX, 1);
+        assert_eq!(max.invoice_id, u64::MAX);
+        assert_eq!(max.expected, u64::MAX.to_string());
+        assert_eq!(max.actual, "1");
+        assert_eq!(max.resolution, "flagged_for_review");
+    }
+
+    #[test]
+    fn discrepancy_serializes_and_deserializes_exact_contract() {
+        let discrepancy = ReconciliationDiscrepancy::amount_mismatch(9, 500, 250);
+        let value = serde_json::to_value(&discrepancy).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "invoice_id": 9,
+                "discrepancy_type": "amount_mismatch",
+                "expected": "500",
+                "actual": "250",
+                "resolution": "flagged_for_review",
+            })
+        );
+
+        let round_tripped: ReconciliationDiscrepancy =
+            serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(round_tripped.invoice_id, discrepancy.invoice_id);
+        assert_eq!(round_tripped.discrepancy_type, discrepancy.discrepancy_type);
+        assert_eq!(round_tripped.expected, discrepancy.expected);
+        assert_eq!(round_tripped.actual, discrepancy.actual);
+        assert_eq!(round_tripped.resolution, discrepancy.resolution);
+    }
+
+    #[tokio::test]
+    async fn fetch_ledger_checkpoint_returns_expected_checkpoint() {
+        let state = test_state();
+        let result = fetch_ledger_checkpoint(&state).await;
+        assert_eq!(
+            result.expect("ledger checkpoint fetch should succeed"),
+            1000
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_single_invoice_returns_none_when_no_discrepancy() {
+        let state = test_state();
+
+        let empty_invoice = serde_json::json!({});
+        let result = reconcile_single_invoice(&state, 1000, &empty_invoice)
+            .await
+            .expect("empty invoice should not error");
+        assert!(result.is_none());
+
+        let in_sync_invoice = serde_json::json!({
+            "invoice_id": 1,
+            "status": "Pending",
+            "amount_usdc": 500,
+        });
+        let result = reconcile_single_invoice(&state, 1000, &in_sync_invoice)
+            .await
+            .expect("in-sync invoice should not error");
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn run_reconciliation_returns_empty_in_sync_report() {
+        let state = test_state();
+        let response = run_reconciliation(State(state)).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(json["checkpoint_ledger"], 1000);
+        assert_eq!(json["checked_records"], 0);
+        assert_eq!(json["discrepancy_count"], 0);
+        assert_eq!(json["discrepancies"], serde_json::json!([]));
+        assert_eq!(json["updated_records"], 0);
+        assert_eq!(json["flagged_records"], 0);
+        assert_eq!(json["in_sync"], true);
+        assert!(json["started_at"].as_str().is_some());
+        assert!(json["completed_at"].as_str().is_some());
+
+        // The response body must deserialize into the report contract.
+        let report: ReconciliationReport = serde_json::from_value(json).unwrap();
+        assert_eq!(report.checkpoint_ledger, 1000);
+        assert_eq!(report.checked_records, 0);
+        assert_eq!(report.discrepancy_count, 0);
+        assert_eq!(report.updated_records, 0);
+        assert_eq!(report.flagged_records, 0);
+        assert!(report.in_sync);
+        assert!(report.discrepancies.is_empty());
+    }
 }

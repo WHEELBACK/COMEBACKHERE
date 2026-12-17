@@ -1,3 +1,18 @@
+/**
+ * @module BatchExpireInvoices
+ *
+ * UI workflow for loading pending invoices by ID and submitting a batch
+ * expiration call against the Soroban invoice contract.
+ *
+ * @remarks
+ * - **Preconditions:** Requires an active `walletAddress` with no blocking
+ *   `walletNotReadyReason`; only invoices in `InvoiceStatus.Pending` are
+ *   selectable for expiration.
+ * - **Invariants:** Input IDs are deduplicated and filtered to positive finite
+ *   numbers before lookup; a confirmation step guards batch submission.
+ * - **Error semantics:** Individual invoice fetch or submission errors are
+ *   collected in `errors` / `resultSummary` without losing successful items.
+ */
 import { useState } from "react"
 import { StatusBadge } from "./StatusBadge"
 import { fetchInvoice, batchExpireInvoices } from "../utils/soroban"
@@ -26,6 +41,12 @@ interface ResultSummary {
   errors: { id: string; msg: string }[]
 }
 
+/**
+ * Renders the batch invoice expiration lookup, selection, confirmation, and
+ * result summary workflow.
+ *
+ * @param props - Active wallet address and optional readiness blocker message.
+ */
 export function BatchExpireInvoices({ walletAddress, walletNotReadyReason = null }: BatchExpireInvoicesProps) {
   const [idInput, setIdInput] = useState("")
   const [invoices, setInvoices] = useState<Invoice[]>([])

@@ -107,6 +107,22 @@ fn validate_signed_xdr(xdr: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Request a refund for a paid invoice (`POST /invoices/{id}/refund`).
+///
+/// # Arguments
+/// - `state`: Shared [`AppState`] containing the Soroban client and idempotency store.
+/// - `id`: Numeric invoice identifier from the URL path.
+/// - `headers`: Request headers; honours optional `Idempotency-Key` to prevent duplicate refunds.
+/// - `body`: Validated [`RefundRequest`] carrying `payer` (`G...` Stellar key) and `signed_xdr`.
+///
+/// # Authorization & Invariants
+/// - Only the original invoice payer may request a refund (`403 Forbidden` otherwise).
+/// - Refund is valid only for paid invoices (`422 Unprocessable Entity` if unpaid or invalid input).
+/// - Reusing an `Idempotency-Key` with a different request payload fails with `422`.
+///
+/// # Error Semantics
+/// Returns `200 OK` on success, `403` when unauthorized, `404` when the invoice is missing,
+/// `422` on validation/state/idempotency errors, and `500` on unexpected upstream failures.
 #[utoipa::path(
     post,
     path = "/invoices/{id}/refund",

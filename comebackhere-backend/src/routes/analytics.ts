@@ -1,3 +1,19 @@
+/**
+ * @module routes/analytics
+ *
+ * Express router serving merchant invoice analytics and time-series endpoints.
+ *
+ * @remarks
+ * - **Query validation:** Incoming query parameters are validated via
+ *   `validateQuery(analyticsQuerySchema)` before MongoDB aggregation runs.
+ * - **Resource invariants:** Aggregation cursors are bounded by
+ *   `AGGREGATION_BATCH_SIZE` (`500`), `MAX_AGGREGATION_ROWS` (`100_000`), and
+ *   `AGGREGATION_MAX_TIME_MS` (`10_000` ms); series results are cached in a
+ *   bounded LRU-style `BoundedCache` (`100` entries, `30_000` ms TTL).
+ * - **Error semantics:** Validation errors return HTTP `400`; MongoDB timeouts
+ *   or connection errors propagate through `asyncHandler` to the shared Express
+ *   error middleware.
+ */
 import { Router, type Request, type Response } from "express"
 import { connectMongo, getInvoicesCollection } from "../db/mongo.js"
 import { validateQuery } from "../middleware/validate.js"

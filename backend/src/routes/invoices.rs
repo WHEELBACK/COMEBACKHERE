@@ -14,6 +14,17 @@ use crate::types::{CreateInvoiceRequest, ErrorResponse};
 
 
 /// Validate that the input is a valid Stellar public key (G-prefixed, 56 chars, base32).
+///
+/// # Arguments
+/// * `key` - Candidate Stellar account id.
+///
+/// # Returns
+/// `Ok(())` when `key` is a 56-character string starting with `G` whose
+/// remaining characters are base32 (`A-Z`, `2-7`).
+///
+/// # Errors
+/// Returns a human-readable message for a wrong prefix/length or for
+/// characters outside the Stellar base32 alphabet.
 fn validate_stellar_pubkey(key: &str) -> Result<(), String> {
     if !key.starts_with('G') || key.len() != 56 {
         return Err("Invalid Stellar public key format".to_string());
@@ -30,6 +41,17 @@ fn validate_stellar_pubkey(key: &str) -> Result<(), String> {
 }
 
 /// Validate XDR signature (base64 format, reasonable length bounds).
+///
+/// # Arguments
+/// * `xdr` - Base64-encoded signed transaction envelope.
+///
+/// # Returns
+/// `Ok(())` when the trimmed value is non-empty, valid base64 and at most
+/// 20 000 characters.
+///
+/// # Errors
+/// Returns a message when the value is empty, not base64, or oversized. The
+/// upper bound prevents unbounded work in downstream Soroban submission.
 fn validate_signed_xdr(xdr: &str) -> Result<(), String> {
     let trimmed = xdr.trim();
     if trimmed.is_empty() {
@@ -52,6 +74,11 @@ fn validate_signed_xdr(xdr: &str) -> Result<(), String> {
 /// Compliance failures must fail closed: when the compliance check is
 /// unavailable, returns a malformed response, or errors out, invoice and
 /// payment operations are rejected rather than allowed to proceed.
+///
+/// # Security
+/// Matching is case-insensitive and intentionally broad: any message carrying
+/// `COMPLIANCE`, `SANCTION`, `MALFORMED` or `UNAVAILABLE` is treated as a
+/// rejection. Callers must never transform a `true` result into an allow.
 fn is_compliance_failure(msg: &str) -> bool {
     let msg = msg.to_ascii_uppercase();
     msg.contains("COMPLIANCE")
@@ -63,6 +90,9 @@ fn is_compliance_failure(msg: &str) -> bool {
 
 /// Lifecycle events emitted for invoices. Merchants subscribe to these via
 /// their configured webhook endpoints.
+///
+/// The wire names are stable (`invoice.created`, …) and are also used as the
+/// subscription filter stored in [`MerchantWebhookConfig::events`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvoiceEvent {
     Created,
@@ -73,6 +103,7 @@ pub enum InvoiceEvent {
 }
 
 impl InvoiceEvent {
+    /// Canonical wire name for this event.
     pub fn as_str(&self) -> &'static str {
         match self {
             InvoiceEvent::Created => "invoice.created",
@@ -102,6 +133,14 @@ impl InvoiceEvent {
 
 /// Build the webhook payload for an invoice lifecycle event. The payload
 /// schema is stable across events: `event`, `invoice_id`, `data`.
+///
+/// # Arguments
+/// * `event` - Lifecycle event being delivered.
+/// * `invoice_id` - On-chain invoice identifier.
+/// * `data` - Event-specific JSON body (for example the created invoice).
+///
+/// # Returns
+/// A JSON object suitable for signing and POSTing to a merchant callback.
 pub fn invoice_event_payload(
     event: InvoiceEvent,
     invoice_id: u64,
@@ -116,6 +155,9 @@ pub fn invoice_event_payload(
 
 /// Merchant-scoped webhook configuration: a callback URL plus the set of
 /// invoice events the merchant wants delivered to it.
+///
+/// `events` entries must be valid [`InvoiceEvent`] wire names; validation is
+/// performed by `validate_merchant_webhook` before persisting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MerchantWebhookConfig {
     pub callback_url: String,
@@ -123,6 +165,9 @@ pub struct MerchantWebhookConfig {
 }
 
 /// Request body for creating/updating a merchant's webhook configuration.
+///
+/// Both fields are required; `callback_url` must be http(s) and at most 2048
+/// characters, and `events` must be a non-empty list of known event names.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateMerchantWebhookRequest {
     pub callback_url: String,
@@ -137,6 +182,9 @@ pub struct MerchantWebhookStore {
 }
 
 impl MerchantWebhookStore {
+    /// Returns the stored configuration for `merchant`, if any.
+    ///
+    /// A poisoned mutex yields `None` instead of panicking.
     pub fn get(&self, merchant: &str) -> Option<MerchantWebhookConfig> {
         self.configs
             .lock()
@@ -144,6 +192,9 @@ impl MerchantWebhookStore {
             .and_then(|map| map.get(merchant).cloned())
     }
 
+    /// Inserts or replaces the configuration for `merchant`.
+    ///
+    /// A poisoned mutex makes the write a no-op rather than panicking.
     pub fn set(&self, merchant: &str, config: MerchantWebhookConfig) {
         if let Ok(mut map) = self.configs.lock() {
             map.insert(merchant.to_string(), config);
@@ -178,6 +229,24 @@ fn validate_merchant_webhook(
 
 }
 
+/// `POST /invoices` - create an invoice from a merchant-signed XDR.
+///
+/// # Preconditions
+/// * `merchant` is a valid Stellar public key.
+/// * `amount_usdc` and `gross_usdc` are positive and `gross_usdc >= amount_usdc`.
+/// * `token` is one of `USDC`, `XLM` or `native`.
+/// * `expires_in_seconds` is positive and `signed_xdr` is bounded base64.
+///
+/// # Responses
+/// * `201` with the created invoice and an emitted `invoice.created` webhook.
+/// * `403` when the signer is not the merchant or compliance rejects the call.
+/// * `422` for any validation failure listed above.
+/// * `500` for unexpected backend failures (details are logged, not returned).
+///
+/// # Security
+/// The pre-signed transaction carries merchant, token, amounts and expiry; the
+/// backend validates them before forwarding to Soroban. Compliance errors fail
+/// closed via [`is_compliance_failure`].
 #[utoipa::path(
     post,
     path = "/invoices",
@@ -330,6 +399,17 @@ pub async fn create_invoice(
     }
 }
 
+/// `GET /invoices/{id}` - fetch a single invoice.
+///
+/// # Responses
+/// * `200` with the invoice JSON.
+/// * `404` when the invoice does not exist.
+/// * `500` when lookup fails or the stored record is missing its merchant
+///   field (rejected to avoid leaking malformed data).
+///
+/// # Security
+/// Merchant ownership must be enforced by the caller's auth context; the
+/// handler logs the merchant for audit and refuses records without one.
 #[utoipa::path(
     get,
     path = "/invoices/{id}",
@@ -428,6 +508,14 @@ mod tests {
 /// Reconcile backend indexed invoice records against on-chain ledger
 /// checkpoint state. Reports discrepancies and safely updates or flags
 /// affected records without destructive data loss.
+///
+/// # Responses
+/// * `200` with the reconciliation report produced by the Soroban client.
+/// * `500` with the client error when reconciliation cannot run.
+///
+/// # Invariants
+/// The handler never deletes records; the client returns a report describing
+/// flags/updates so operators can review mismatches.
 #[utoipa::path(
     post,
     path = "/invoices/reconcile",
@@ -451,6 +539,14 @@ pub async fn reconcile_invoices(State(state): State<AppState>) -> impl IntoRespo
     }
 }
 
+/// `PUT /merchants/{merchant}/webhook` - create or replace a merchant webhook.
+///
+/// # Responses
+/// * `200` with the stored configuration.
+/// * `422` when the URL or event list fails validation.
+///
+/// # Security
+/// The callback URL is trimmed before storage; only http(s) URLs are accepted.
 #[utoipa::path(
     put,
     path = "/merchants/{merchant}/webhook",
@@ -488,6 +584,11 @@ pub async fn update_merchant_webhook(
     (StatusCode::OK, Json(config)).into_response()
 }
 
+/// `GET /merchants/{merchant}/webhook` - read a merchant webhook configuration.
+///
+/// # Responses
+/// * `200` with the configuration.
+/// * `404` when the merchant has not configured a webhook.
 #[utoipa::path(
     get,
     path = "/merchants/{merchant}/webhook",
