@@ -437,6 +437,53 @@ export async function enqueueDistribution(
   )
 }
 
+const distributionEnvelopeSchema = z
+  .object({
+    job: distributionJobSchema,
+    enqueued_at: z.string().refine((v) => !Number.isNaN(Date.parse(v)), {
+      message: "enqueued_at must be a valid ISO timestamp",
+    }),
+  })
+  .strict()
+
+/**
+ * Safely parses and validates a raw queued distribution envelope string.
+ * Returns `null` when JSON is malformed or fails strict schema checks.
+ */
+export function parseDistributionEnvelope(raw: string): DistributionJobEnvelope | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (err) {
+    logger.warn(
+      {
+        raw: raw.slice(0, 200),
+        error: err instanceof Error ? err.message : String(err),
+      },
+      "fee-distributor: discarding unparseable job payload",
+    )
+    return null
+  }
+
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    logger.warn(
+      { raw: raw.slice(0, 200) },
+      "fee-distributor: discarding non-object envelope payload",
+    )
+    return null
+  }
+
+  const result = distributionEnvelopeSchema.safeParse(parsed)
+  if (!result.success) {
+    logger.warn(
+      { issues: result.error.issues.length },
+      "fee-distributor: discarding envelope that failed schema validation",
+    )
+    return null
+  }
+  return result.data
+}
+
 /**
  * Pops and parses one job from the queue head.
  *
@@ -448,29 +495,7 @@ export async function dequeueDistribution(
 ): Promise<DistributionJobEnvelope | null> {
   const raw = await redis.lpop(QUEUE_KEY)
   if (!raw) return null
-
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    logger.warn({ raw: raw.slice(0, 200) }, "fee-distributor: discarding unparseable job payload")
-    return null
-  }
-
-  // Validate the envelope shape; a malformed or tampered envelope is discarded.
-  const envelopeSchema = z.object({
-    job: distributionJobSchema,
-    enqueued_at: z.string(),
-  })
-  const result = envelopeSchema.safeParse(parsed)
-  if (!result.success) {
-    logger.warn(
-      { issues: result.error.issues.length },
-      "fee-distributor: discarding envelope that failed schema validation",
-    )
-    return null
-  }
-  return result.data
+  return parseDistributionEnvelope(raw)
 }
 
 /**
