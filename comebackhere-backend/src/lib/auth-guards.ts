@@ -1,3 +1,17 @@
+/**
+ * @file Auth guards.
+ *
+ * Small, dependency-light validators and typed errors shared by the auth
+ * service. Every validator throws {@link ValidationError} (HTTP 400) rather
+ * than returning sentinel values, so callers can fail closed at the boundary.
+ * `safeTry`/`safeTrySync` are the defensive boundary that converts unexpected
+ * throws into {@link AppError} (HTTP 500) without hiding already-typed errors.
+ *
+ * Invariants:
+ * - Validators never mutate their input and never accept unbounded strings.
+ * - `AppError` subclasses carry a stable `code` and `statusCode`.
+ * - `requirePresent` is the only guard that throws {@link UnauthorizedError}.
+ */
 import { StrKey } from '@stellar/stellar-sdk';
 
 /**
@@ -8,9 +22,16 @@ import { StrKey } from '@stellar/stellar-sdk';
  * layer) without leaking implementation details.
  */
 export class AppError extends Error {
+  /** Stable machine-readable error code (for example `VALIDATION_ERROR`). */
   public readonly code: string;
+  /** HTTP status the transport layer should return for this error. */
   public readonly statusCode: number;
 
+  /**
+   * @param message Human-readable, safe to return to clients.
+   * @param code Stable error code.
+   * @param statusCode HTTP status associated with the error.
+   */
   constructor(message: string, code: string, statusCode: number) {
     super(message);
     this.name = new.target.name;
@@ -21,15 +42,35 @@ export class AppError extends Error {
   }
 }
 
+/**
+ * Validation failure (HTTP 400).
+ *
+ * @remarks
+ * `field` identifies the offending input when known, allowing the transport
+ * layer to render a per-field error without parsing the message.
+ */
 export class ValidationError extends AppError {
+  /** Name of the invalid field, when the validator knows it. */
   public readonly field?: string;
 
+  /**
+   * @param message Human-readable validation message.
+   * @param field Optional field name.
+   */
   constructor(message: string, field?: string) {
     super(message, 'VALIDATION_ERROR', 400);
     this.field = field;
   }
 }
 
+/**
+ * Missing or invalid credentials (HTTP 401).
+ *
+ * @remarks
+ * Thrown by {@link requirePresent} and by auth middleware when a session or
+ * credential is absent. The default message is intentionally generic so it
+ * does not disclose which check failed.
+ */
 export class UnauthorizedError extends AppError {
   constructor(message = 'Unauthorized') {
     super(message, 'UNAUTHORIZED', 401);
@@ -39,6 +80,10 @@ export class UnauthorizedError extends AppError {
 /**
  * Default bounds. Kept as exported constants so tests and callers can reason
  * about the limits without duplicating magic numbers.
+ *
+ * @remarks
+ * These are character counts, not bytes. They apply before any storage or
+ * logging, bounding memory and header/cache-key growth under load.
  */
 export const LIMITS = {
   /** Generic short identifier (e.g. usernames, nonces). */
@@ -69,8 +114,14 @@ function isBoundedNonEmptyString(
 /**
  * Validates a required, non-empty, bounded string.
  *
+ * @param value Untrusted value.
+ * @param field Field name used in error messages.
+ * @param maxLength Maximum accepted length in characters.
+ * @returns The original string (untrimmed) when it is valid.
  * @throws {ValidationError} when the value is null/undefined, not a string,
  *   empty/whitespace-only, or exceeds `maxLength`.
+ * @example
+ * validateNonEmptyString('merchant-1', 'merchantId'); // 'merchant-1'
  */
 export function validateNonEmptyString(
   value: unknown,
@@ -98,6 +149,12 @@ export function validateNonEmptyString(
 /**
  * Validates an optional bounded string. Returns `undefined` when the value is
  * null/undefined; otherwise applies the same rules as `validateNonEmptyString`.
+ *
+ * @param value Untrusted value.
+ * @param field Field name used in error messages.
+ * @param maxLength Maximum accepted length in characters.
+ * @returns `undefined` for null/undefined, otherwise the validated string.
+ * @throws {ValidationError} for present but invalid values.
  */
 export function validateOptionalString(
   value: unknown,
@@ -113,8 +170,13 @@ export function validateOptionalString(
 /**
  * Validates a Stellar account address (ed25519 public key) using StrKey.
  *
+ * @param value Untrusted value.
+ * @param field Field name used in error messages.
+ * @returns The validated `G...` account address.
  * @throws {ValidationError} when the value is missing, malformed, or not a
  *   valid Stellar `G...` account address.
+ * @example
+ * validateStellarAddress('GAAAA...WHF'); // returns the address
  */
 export function validateStellarAddress(
   value: unknown,
