@@ -1,3 +1,28 @@
+/**
+ * @file Dispute routes.
+ *
+ * @remarks
+ * Express `Request`/`Response` are the transport types for the handlers.
+ * Disputes are kept in an in-memory map keyed by `${settlement_id}-${createdAt}`
+ * and votes are keyed by signer so a signer can vote at most once per dispute.
+ *
+ * Invariants:
+ * - `disputeStatuses` (imported from `schemas`) is the single source of truth
+ *   for the public status vocabulary: `Raised` while `outcome` is null,
+ *   `Resolved` afterwards.
+ * - A dispute resolves only when the winning side reaches
+ *   `DISPUTE_VOTE_THRESHOLD` (env override, default 2); weights are summed per
+ *   side and the outcome is immutable once set.
+ * - Voter identities are admin-only (`x-admin-key`); a wrong key is `401`
+ *   rather than a silent downgrade. Everyone else sees tallies only.
+ * - Unknown disputes are `404`, duplicate votes and invalid state
+ *   transitions are `409`, malformed payloads are `400`.
+ *
+ * Typical flow:
+ * 1. `POST /disputes` raises a dispute (settlement moves to `OnHold`).
+ * 2. `POST /disputes/:id/votes` records weighted signer votes.
+ * 3. `GET /disputes` / `GET /disputes/:id` read tallies (admin sees voters).
+ */
 import { Router, type Request, type Response } from "express"
 import { requireEnv } from "../lib/env.js"
 import { asyncHandler, ConflictError, NotFoundError, UnauthorizedError } from "../lib/errors.js"
@@ -37,7 +62,13 @@ interface DisputeRecord {
 }
 const disputes = new Map<string, DisputeRecord>()
 
-/** Clears every stored dispute — used by tests for isolation. */
+/**
+ * Clears every stored dispute.
+ *
+ * @remarks
+ * Only intended for test isolation: it drops all records and votes, so any
+ * dispute id held by a caller becomes invalid afterwards.
+ */
 export function _resetDisputeStore(): void {
   disputes.clear()
 }
@@ -429,6 +460,13 @@ router.post("/:id/vote", validateBody(voteBodySchema), asyncHandler(async (req: 
   })
 }))
 
+/**
+ * Payload accepted by `POST /disputes`.
+ *
+ * @property claimant_address Stellar public key of the disputing party.
+ * @property settlement_id Positive integer string identifying the settlement.
+ * @property reason Optional human-readable explanation, stored verbatim.
+ */
 export interface CreateDisputeBody {
   /** Stellar public key of the party raising the dispute (claimant). */
   claimant_address: string
@@ -534,4 +572,11 @@ router.post("/", validateBody(createDisputeSchema), asyncHandler(async (req: Req
   })
 }))
 
+/**
+ * Express router mounted at `/disputes`.
+ *
+ * @remarks
+ * Importing this module creates a process-wide in-memory store; tests must call
+ * {@link _resetDisputeStore} between cases to avoid cross-test leakage.
+ */
 export default router
