@@ -1,3 +1,18 @@
+/**
+ * @module lib/soroban
+ *
+ * Soroban RPC client factory, network passphrase resolution, and ScVal helpers
+ * for ComebackHere backend contract interactions.
+ *
+ * @remarks
+ * - **Preconditions:** `NETWORK_PASSPHRASE` must be explicitly configured;
+ *   `getNetworkPassphrase()` fails closed with HTTP `503` rather than silently
+ *   signing against `STANDALONE`.
+ * - **Invariants:** Contract IDs, holder addresses, and method names are
+ *   validated via `soroban-input-guards` before assembling XDR invocations.
+ * - **Error semantics:** Transport, simulation, and XDR decoding failures
+ *   propagate as typed `Error` instances with HTTP status annotations where applicable.
+ */
 import {
   Keypair,
   Networks,
@@ -27,6 +42,12 @@ export type SorobanClient = {
   getHealth?: () => ReturnType<SorobanRpc.Server["getHealth"]>
 }
 
+/**
+ * Create a lightweight [`SorobanClient`] adapter backed by `SorobanRpc.Server`.
+ *
+ * @param rpcUrl - Soroban JSON-RPC endpoint URL.
+ * @returns Client wrapper exposing account, simulation, submission, event, and ledger queries.
+ */
 export function buildSorobanClient(rpcUrl: string): SorobanClient {
   const server = new SorobanRpc.Server(rpcUrl)
   return {
