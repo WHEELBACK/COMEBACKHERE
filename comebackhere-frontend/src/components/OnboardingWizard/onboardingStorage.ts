@@ -27,16 +27,87 @@ export const INITIAL_WIZARD_STATE: WizardState = {
   invoiceCreated: false,
 }
 
+const WIZARD_STATE_KEYS = new Set<string>([
+  "currentStep",
+  "walletAddress",
+  "verified",
+  "invoiceAmount",
+  "invoiceRecipient",
+  "invoiceCreated",
+])
+
+export function parseWizardState(raw: string): WizardState | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (err) {
+    console.warn("onboardingStorage: malformed wizard state JSON", err)
+    return null
+  }
+
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    console.warn("onboardingStorage: wizard state must be a plain JSON object")
+    return null
+  }
+
+  const record = parsed as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!WIZARD_STATE_KEYS.has(key)) {
+      console.warn("onboardingStorage: rejecting unexpected wizard state key", key)
+      return null
+    }
+  }
+
+  const state: WizardState = { ...INITIAL_WIZARD_STATE }
+
+  if ("currentStep" in record) {
+    if (
+      typeof record.currentStep !== "number" ||
+      !Number.isInteger(record.currentStep) ||
+      record.currentStep < 0
+    ) {
+      return null
+    }
+    state.currentStep = record.currentStep
+  }
+  if ("walletAddress" in record) {
+    if (typeof record.walletAddress !== "string") return null
+    state.walletAddress = record.walletAddress
+  }
+  if ("verified" in record) {
+    if (typeof record.verified !== "boolean") return null
+    state.verified = record.verified
+  }
+  if ("invoiceAmount" in record) {
+    if (typeof record.invoiceAmount !== "string") return null
+    state.invoiceAmount = record.invoiceAmount
+  }
+  if ("invoiceRecipient" in record) {
+    if (typeof record.invoiceRecipient !== "string") return null
+    state.invoiceRecipient = record.invoiceRecipient
+  }
+  if ("invoiceCreated" in record) {
+    if (typeof record.invoiceCreated !== "boolean") return null
+    state.invoiceCreated = record.invoiceCreated
+  }
+
+  return state
+}
+
 export function loadWizardState(): WizardState {
   try {
     const stored = window.localStorage.getItem(ONBOARDING_STATE_KEY)
     if (stored) {
-      return { ...INITIAL_WIZARD_STATE, ...(JSON.parse(stored) as Partial<WizardState>) }
+      const validated = parseWizardState(stored)
+      if (validated) {
+        return validated
+      }
+      window.localStorage.removeItem(ONBOARDING_STATE_KEY)
     }
   } catch {
     // unreadable or corrupt state: start from the first step
   }
-  return INITIAL_WIZARD_STATE
+  return { ...INITIAL_WIZARD_STATE }
 }
 
 export function saveWizardState(state: WizardState): void {
