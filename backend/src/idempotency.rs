@@ -105,25 +105,26 @@ impl IdempotencyStore {
     /// primitive webhook receivers use to dedupe by delivery/event id so that
     /// retries do not double-process a payload.
     pub fn try_claim(&self, key: String) -> bool {
-        // Evict a stale entry first so an expired key can be reclaimed.
+        // A live entry means this delivery was already claimed: reject the
+        // duplicate instead of treating the existing placeholder as a new win.
         if let Some(entry) = self.inner.get(&key) {
-            if entry.recorded_at.elapsed() >= self.ttl {
-                drop(entry);
-                self.inner.remove(&key);
+            if entry.recorded_at.elapsed() < self.ttl {
+                return false;
             }
         }
-        self.inner
-            .entry(key.clone())
-            .or_insert_with(|| CachedResponse {
+
+        // Stale entries are safe to replace with a fresh claim.
+        self.inner.remove(&key);
+        self.inner.insert(
+            key,
+            CachedResponse {
                 status: 0,
                 body: serde_json::Value::Null,
                 recorded_at: Instant::now(),
                 payload_hash: String::new(),
-            })
-            .recorded_at
-            .elapsed()
-            < self.ttl
-            && self.inner.get(&key).map(|e| e.status == 0).unwrap_or(false)
+            },
+        );
+        true
     }
 
     /// Remove every entry whose TTL has elapsed. Called both lazily on lookup

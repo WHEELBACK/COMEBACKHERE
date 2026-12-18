@@ -397,7 +397,14 @@ mod tests {
     fn test_calculate_fees_overflow() {
         let distributor = FeeDistributor::new(FeeDistributorConfig::default());
         let result = distributor.calculate_fees(u64::MAX);
-        assert!(result.is_err());
+        assert!(
+            result.is_ok(),
+            "u128 intermediates must avoid truncation: {result:?}"
+        );
+        assert_eq!(
+            result.expect("large amount should not overflow").gross_amount,
+            u64::MAX
+        );
     }
 
     #[test]

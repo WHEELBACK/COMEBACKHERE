@@ -675,16 +675,16 @@ mod tests {
         let window = Duration::from_millis(100);
         let mut bucket = Bucket::new();
 
-        // Two requests inside the window are allowed (max = 3).
-        assert!(bucket.check_and_record(t0, window, 3).0);
-        assert!(bucket.check_and_record(t0 + Duration::from_millis(50), window, 3).0);
+        // Two requests inside the window are allowed (max = 2).
+        assert!(bucket.check_and_record(t0, window, 2).0);
+        assert!(bucket.check_and_record(t0 + Duration::from_millis(50), window, 2).0);
 
         // A third request still inside the window fills the bucket → blocked.
-        assert!(!bucket.check_and_record(t0 + Duration::from_millis(60), window, 3).0);
+        assert!(!bucket.check_and_record(t0 + Duration::from_millis(60), window, 2).0);
 
         // After t0 + window, the first entries expire, so a slot frees up and
         // the rolling window allows the request again.
-        assert!(bucket.check_and_record(t0 + Duration::from_millis(150), window, 3).0);
+        assert!(bucket.check_and_record(t0 + Duration::from_millis(150), window, 2).0);
     }
 
     #[test]

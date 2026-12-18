@@ -247,8 +247,7 @@ mod tests {
             .with_state(state)
     }
 
-    const MERCHANT: &str =
-        "GMERCHANT0000000000000000000000000000000000000000000000000000";
+    const MERCHANT: &str = "GMERCHANTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const PAYER: &str =
         "GPAYER0000000000000000000000000000000000000000000000000000";
 
@@ -372,8 +371,8 @@ mod tests {
         let resp = server
             .post("/invoices/1/cancel")
             .json(&serde_json::json!({
-                "merchant": "GOTHER00000000000000000000000000000000000000000000000000000",
-                "signed_xdr": "AAAA=="
+                "merchant": "GOTHERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "signed_xdr": "AAAA"
             }))
             .await;
 
@@ -395,7 +394,7 @@ mod tests {
             .post("/invoices/1/cancel")
             .json(&serde_json::json!({
                 "merchant": MERCHANT,
-                "signed_xdr": "AAAA=="
+                "signed_xdr": "AAAA"
             }))
             .await;
 

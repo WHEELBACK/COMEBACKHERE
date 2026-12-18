@@ -229,15 +229,18 @@ mod tests {
     /// condition (primary unreachable).
     #[tokio::test]
     async fn reports_soroban_rpc_healthy_when_failover_endpoint_is_available() {
-        // Primary RPC is down; fallback RPC is up.
-        let primary_addr = spawn_mock_dependencies(false, true).await;
+        // Primary RPC is truly unreachable (connection refused); fallback is up.
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        drop(primary_listener);
+
         let fallback_addr = spawn_mock_dependencies(true, true).await;
 
         let client = Arc::new(SorobanClient::with_fallbacks(
             format!("http://{primary_addr}/soroban/rpc"),
             vec![format!("http://{fallback_addr}/soroban/rpc")],
             "contract".to_string(),
-            format!("http://{primary_addr}"),
+            format!("http://{fallback_addr}"),
         ));
         let health_addr = spawn_health_server(client).await;
 
