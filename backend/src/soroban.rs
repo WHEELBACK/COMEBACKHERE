@@ -12,6 +12,22 @@ const CONTRACT_NOT_FOUND: u32 = 6;
 const CONTRACT_UNAUTHORIZED: u32 = 1;
 const CONTRACT_NOT_PAID: u32 = 10;
 
+/// Typed domain errors raised by the Soroban transport layer.
+///
+/// These are deliberately distinct from the magic-string contract errors
+/// (`NOT_FOUND`, `UNAUTHORIZED`, `NOT_PAID`) returned by RPC calls so callers
+/// can downcast a failure instead of parsing its display text.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum SorobanError {
+    /// The client has no usable RPC endpoint to send a request to.
+    #[error("no Soroban RPC endpoint configured")]
+    NoRpcEndpoint,
+    /// Defensive fallback for the retry loop; the loop always returns from
+    /// inside its body before reaching this state.
+    #[error("Soroban retry budget exhausted after {attempts} attempts")]
+    RetryBudgetExhausted { attempts: u32 },
+}
+
 /// Maximum number of retry attempts for transient failures.
 const MAX_RETRIES: u32 = 3;
 /// Initial backoff delay in milliseconds.
@@ -134,8 +150,12 @@ where
             }
         }
     }
-    // Unreachable, but satisfies the compiler.
-    unreachable!()
+    // Defensive fallback: every loop iteration returns, but if the bounds are
+    // ever changed this must surface as a typed error instead of a panic.
+    Err(SorobanError::RetryBudgetExhausted {
+        attempts: MAX_RETRIES + 1,
+    }
+    .into())
 }
 
 /// Lightweight logging that works whether or not `tracing` is in scope.
@@ -144,7 +164,7 @@ where
 fn tracing_or_eprintln(attempt: u32, delay_ms: u64, err: &anyhow::Error) {
     eprintln!(
         "[soroban] transient error on attempt {}, retrying in {}ms: {}",
-        attempt + 1,
+        attempt.saturating_add(1),
         delay_ms,
         err
     );
@@ -291,7 +311,18 @@ impl SorobanClient {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| anyhow!("no Soroban RPC endpoint configured")))
+        Err(Self::last_rpc_error(last_err))
+    }
+
+    /// Convert the failover loop's terminal state into a deterministic error.
+    ///
+    /// `None` means no endpoint was ever attempted (invalid configuration);
+    /// `Some(err)` propagates the last transport failure unchanged.
+    fn last_rpc_error(last_err: Option<anyhow::Error>) -> anyhow::Error {
+        match last_err {
+            Some(err) => err,
+            None => SorobanError::NoRpcEndpoint.into(),
+        }
     }
 
     /// POST to a single Soroban RPC endpoint (wrapped with retry).
@@ -749,6 +780,67 @@ mod tests {
         },
     };
     use tokio::net::TcpListener;
+
+    // -----------------------------------------------------------------------
+    // Typed-error regression tests (#1215)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn missing_rpc_endpoint_returns_deterministic_typed_error() {
+        let err = SorobanClient::last_rpc_error(None);
+        assert_eq!(
+            err.downcast_ref::<SorobanError>(),
+            Some(&SorobanError::NoRpcEndpoint),
+            "missing endpoint must surface a typed domain error, not a panic"
+        );
+        assert_eq!(err.to_string(), "no Soroban RPC endpoint configured");
+    }
+
+    #[test]
+    fn last_rpc_error_preserves_the_original_transport_failure() {
+        let err = SorobanClient::last_rpc_error(Some(anyhow!("connection refused")));
+        assert!(err.downcast_ref::<SorobanError>().is_none());
+        assert_eq!(err.to_string(), "connection refused");
+    }
+
+    #[tokio::test]
+    async fn with_retry_non_transient_error_is_returned_without_panicking() {
+        let attempts = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&attempts);
+        let result = with_retry(|| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(anyhow!("NOT_FOUND"))
+            }
+        })
+        .await;
+
+        let err = result.expect_err("contract-level error must fail immediately");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(err.to_string(), "NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn with_retry_recovers_on_a_later_attempt() {
+        let attempts = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&attempts);
+        let result = with_retry(|| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    Err(anyhow!("request timed out"))
+                } else {
+                    Ok(42)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result.expect("transient error should be retried"), 42);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
 
     // -----------------------------------------------------------------------
     // Unit tests for `is_transient`
