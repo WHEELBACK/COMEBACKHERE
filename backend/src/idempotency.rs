@@ -97,6 +97,16 @@ impl IdempotencyStore {
         format!("{:x}", hasher.finish())
     }
 
+    /// Number of entries currently held by the store (live or not yet swept).
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Whether the store holds no entries at all.
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
     /// Atomically claim a key for processing.
     ///
     /// Returns `true` if the caller now owns the key and should process the
@@ -105,31 +115,43 @@ impl IdempotencyStore {
     /// primitive webhook receivers use to dedupe by delivery/event id so that
     /// retries do not double-process a payload.
     pub fn try_claim(&self, key: String) -> bool {
-        // Evict a stale entry first so an expired key can be reclaimed.
-        if let Some(entry) = self.inner.get(&key) {
-            if entry.recorded_at.elapsed() >= self.ttl {
-                drop(entry);
-                self.inner.remove(&key);
+        use dashmap::mapref::entry::Entry;
+
+        match self.inner.entry(key) {
+            Entry::Occupied(mut occupied) => {
+                let entry = occupied.get_mut();
+                if entry.recorded_at.elapsed() >= self.ttl {
+                    // Expired claim: reclaim it for the new delivery.
+                    *entry = CachedResponse {
+                        status: 0,
+                        body: serde_json::Value::Null,
+                        recorded_at: Instant::now(),
+                        payload_hash: String::new(),
+                    };
+                    true
+                } else {
+                    // Live claim held by another delivery: dedupe it.
+                    false
+                }
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(CachedResponse {
+                    status: 0,
+                    body: serde_json::Value::Null,
+                    recorded_at: Instant::now(),
+                    payload_hash: String::new(),
+                });
+                true
             }
         }
-        self.inner
-            .entry(key)
-            .or_insert_with(|| CachedResponse {
-                status: 0,
-                body: serde_json::Value::Null,
-                recorded_at: Instant::now(),
-            })
-            .recorded_at
-            .elapsed()
-            < self.ttl
-            && self.inner.get(&key).map(|e| e.status == 0).unwrap_or(false)
     }
 
     /// Remove every entry whose TTL has elapsed. Called both lazily on lookup
     /// (via [`Self::get`]) and periodically by the background sweeper so that
     /// entries are evicted even when they are never looked up again.
     pub fn purge_expired(&self) {
-        self.inner.retain(|_, entry| entry.recorded_at.elapsed() < self.ttl);
+        self.inner
+            .retain(|_, entry| entry.recorded_at.elapsed() < self.ttl);
     }
 }
 
@@ -158,7 +180,9 @@ mod tests {
 
         // A fresh entry must survive until its TTL elapses.
         let fresh_key = "pay:1:fresh".to_string();
-        store.insert(fresh_key.clone(), 200, serde_json::json!({"ok": true}));
+        let fresh_body = serde_json::json!({"ok": true});
+        let fresh_hash = IdempotencyStore::hash_payload(&fresh_body);
+        store.insert(fresh_key.clone(), 200, fresh_body, fresh_hash);
         assert!(store.inner.contains_key(&fresh_key));
 
         // Let a sweeper run past the TTL and confirm eviction happens on its
@@ -176,7 +200,9 @@ mod tests {
         let ttl = Duration::from_secs(60);
         let store = IdempotencyStore::new_with_sweep_interval(ttl, Duration::from_secs(3600));
 
-        store.insert("pay:2:live".to_string(), 200, serde_json::json!({"ok": true}));
+        let live_body = serde_json::json!({"ok": true});
+        let live_hash = IdempotencyStore::hash_payload(&live_body);
+        store.insert("pay:2:live".to_string(), 200, live_body, live_hash);
         store.purge_expired();
         assert_eq!(store.inner.len(), 1);
     }
@@ -187,7 +213,9 @@ mod tests {
         let ttl = Duration::from_millis(20);
         let store = IdempotencyStore::new_with_sweep_interval(ttl, Duration::from_secs(3600));
 
-        store.insert("pay:3:stale".to_string(), 200, serde_json::json!({"ok": true}));
+        let stale_body = serde_json::json!({"ok": true});
+        let stale_hash = IdempotencyStore::hash_payload(&stale_body);
+        store.insert("pay:3:stale".to_string(), 200, stale_body, stale_hash);
         // Backdate the entry past its TTL.
         {
             let mut entry = store.inner.get_mut("pay:3:stale").unwrap();
@@ -206,9 +234,18 @@ mod tests {
         );
         let key = IdempotencyStore::make_key("webhook", 0, "evt_123");
 
-        assert!(store.try_claim(key.clone()), "first delivery should be claimed");
-        assert!(!store.try_claim(key.clone()), "retried delivery must be deduped");
-        assert!(!store.try_claim(key), "further retries must also be deduped");
+        assert!(
+            store.try_claim(key.clone()),
+            "first delivery should be claimed"
+        );
+        assert!(
+            !store.try_claim(key.clone()),
+            "retried delivery must be deduped"
+        );
+        assert!(
+            !store.try_claim(key),
+            "further retries must also be deduped"
+        );
     }
 
     /// Distinct delivery ids are each claimed exactly once.

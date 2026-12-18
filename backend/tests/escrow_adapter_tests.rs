@@ -7,7 +7,7 @@
 //! - Concurrent operation safety
 //! - State machine transitions
 
-use comebackhere_backend::escrow_adapter::{EscrowAdapter, EscrowConfig, EscrowError, EscrowState};
+use comebackhere_backend::escrow_adapter::{EscrowAdapter, EscrowConfig, EscrowState};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -75,17 +75,20 @@ async fn test_graceful_degradation_high_load() {
 async fn test_operation_counter_cleanup() {
     let adapter = EscrowAdapter::new();
 
-    let initial = adapter.concurrent_ops.load(std::sync::atomic::Ordering::SeqCst);
+    let initial = adapter.active_operations();
     assert_eq!(initial, 0);
 
     {
         let _guard = adapter.acquire_operation_slot().unwrap();
-        let during = adapter.concurrent_ops.load(std::sync::atomic::Ordering::SeqCst);
+        let during = adapter.active_operations();
         assert_eq!(during, 1);
     }
 
-    let final_count = adapter.concurrent_ops.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(final_count, 0, "Counter should decrement when guard is dropped");
+    let final_count = adapter.active_operations();
+    assert_eq!(
+        final_count, 0,
+        "Counter should decrement when guard is dropped"
+    );
 }
 
 // ============================================================================
@@ -100,7 +103,7 @@ async fn test_escrow_zero_amount_rejected() {
     let result = adapter
         .deposit(
             "escrow-1",
-            "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             0,
         )
         .await;
@@ -119,7 +122,7 @@ async fn test_escrow_max_u64_rejected() {
     let result = adapter
         .deposit(
             "escrow-1",
-            "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             u64::MAX,
         )
         .await;
@@ -138,7 +141,7 @@ async fn test_escrow_min_valid_amount() {
     let result = adapter
         .deposit(
             "escrow-1",
-            "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             1,
         )
         .await;
@@ -157,7 +160,7 @@ async fn test_escrow_large_valid_amount() {
     let result = adapter
         .deposit(
             "escrow-1",
-            "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             large_amount,
         )
         .await;
@@ -186,7 +189,7 @@ async fn test_escrow_operation_timeout() {
     let result = adapter
         .deposit(
             "escrow-1",
-            "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             1_000_000,
         )
         .await;
@@ -210,7 +213,7 @@ async fn test_escrow_normal_timeout_no_timeout() {
     let result = adapter
         .deposit(
             "escrow-1",
-            "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             1_000_000,
         )
         .await;
@@ -237,7 +240,7 @@ async fn test_concurrent_operations_safe() {
             let result = adapter
                 .deposit(
                     &escrow_id,
-                    "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+                    "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                     1_000_000,
                 )
                 .await;
@@ -246,11 +249,16 @@ async fn test_concurrent_operations_safe() {
         handles.push(handle);
     }
 
-    let results: Vec<_> = futures::future::join_all(handles).await;
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        results.push(handle.await.expect("escrow task should complete"));
+    }
 
     // All operations should succeed
-    let all_success = results.iter().all(|r| r.is_ok() && *r.as_ref().unwrap());
-    assert!(all_success, "All concurrent operations should succeed");
+    assert!(
+        results.iter().all(|r| *r),
+        "All concurrent deposit operations should succeed"
+    );
 }
 
 /// Test concurrent operations don't cause data corruption
@@ -267,7 +275,7 @@ async fn test_concurrent_operations_no_corruption() {
             adapter
                 .deposit(
                     &format!("escrow-{}", i),
-                    "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+                    "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                     1_000_000,
                 )
                 .await
@@ -275,14 +283,20 @@ async fn test_concurrent_operations_no_corruption() {
         handles.push(handle);
     }
 
-    let results: Vec<_> = futures::future::join_all(handles).await;
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        results.push(handle.await.expect("escrow task should complete"));
+    }
 
     // All operations should complete
     assert_eq!(results.len(), operation_count);
 
     // Final counter should be 0
-    let final_count = adapter.concurrent_ops.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(final_count, 0, "Counter should be 0 after all operations complete");
+    let final_count = adapter.active_operations();
+    assert_eq!(
+        final_count, 0,
+        "Counter should be 0 after all operations complete"
+    );
 }
 
 // ============================================================================
@@ -307,7 +321,7 @@ async fn test_state_transition_active_to_released() {
     let _deposit = adapter
         .deposit(
             "escrow-1",
-            "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             1_000_000,
         )
         .await
@@ -353,7 +367,7 @@ async fn test_invalid_state_transition_released_cancel() {
     let _deposit = adapter
         .deposit(
             "escrow-1",
-            "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             1_000_000,
         )
         .await
@@ -382,14 +396,14 @@ async fn test_empty_escrow_id_rejected() {
     let result = adapter
         .deposit(
             "",
-            "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             1_000_000,
         )
         .await;
 
     assert!(result.is_err());
     if let Err(e) = result {
-        assert!(e.to_string().contains("NullInput"));
+        assert!(e.to_string().contains("escrow_id cannot be empty"));
     }
 }
 
@@ -413,14 +427,12 @@ async fn test_invalid_stellar_account_format() {
 
     let invalid_accounts = vec![
         "ABRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7", // Wrong prefix
-        "GBRPYHIL", // Too short
+        "GBRPYHIL",                                                // Too short
         "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7!", // Invalid character
     ];
 
     for account in invalid_accounts {
-        let result = adapter
-            .deposit("escrow-1", account, 1_000_000)
-            .await;
+        let result = adapter.deposit("escrow-1", account, 1_000_000).await;
 
         assert!(result.is_err(), "Account {} should be invalid", account);
     }
@@ -463,9 +475,13 @@ async fn test_overflow_prevention_balance() {
     let adapter = EscrowAdapter::new();
 
     // Validate amount at max_amount / 2 won't overflow
-    let safe_amount = adapter.config.max_amount / 2;
+    let safe_amount = adapter.max_amount() / 2;
     let result = adapter
-        .deposit("escrow-1", "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7", safe_amount)
+        .deposit(
+            "escrow-1",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            safe_amount,
+        )
         .await;
 
     assert!(result.is_ok(), "Safe amount should be accepted");
@@ -477,13 +493,13 @@ async fn test_max_amount_prevents_overflow() {
     let adapter = EscrowAdapter::new();
 
     // The default max_amount is u64::MAX / 2
-    assert_eq!(adapter.config.max_amount, u64::MAX / 2);
+    assert_eq!(adapter.max_amount(), u64::MAX / 2);
 
     // Trying to deposit more should fail
     let result = adapter
         .deposit(
             "escrow-1",
-            "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             u64::MAX / 2 + 1,
         )
         .await;
@@ -501,16 +517,33 @@ async fn test_error_messages_informative() {
     let adapter = EscrowAdapter::new();
 
     // Zero amount error
-    let err1 = adapter.deposit("e1", "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7", 0).await.unwrap_err();
+    let err1 = adapter
+        .deposit(
+            "e1",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            0,
+        )
+        .await
+        .unwrap_err();
     assert!(!err1.to_string().is_empty());
 
     // Invalid account error
-    let err2 = adapter.deposit("e2", "INVALID", 1_000_000).await.unwrap_err();
+    let err2 = adapter
+        .deposit("e2", "INVALID", 1_000_000)
+        .await
+        .unwrap_err();
     assert!(!err2.to_string().is_empty());
     assert!(err2.to_string().contains("Invalid"));
 
     // Empty ID error
-    let err3 = adapter.deposit("", "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7", 1_000_000).await.unwrap_err();
+    let err3 = adapter
+        .deposit(
+            "",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            1_000_000,
+        )
+        .await
+        .unwrap_err();
     assert!(!err3.to_string().is_empty());
 }
 
@@ -527,7 +560,7 @@ async fn test_rapid_sequential_operations() {
         let result = adapter
             .deposit(
                 &format!("escrow-{}", i),
-                "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+                "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 1_000_000,
             )
             .await;
@@ -559,7 +592,7 @@ async fn test_modified_at_timestamp_updated() {
     let escrow1 = adapter
         .deposit(
             "escrow-1",
-            "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             1_000_000,
         )
         .await
@@ -569,5 +602,8 @@ async fn test_modified_at_timestamp_updated() {
 
     let escrow2 = adapter.lock("escrow-1").await.unwrap();
 
-    assert!(escrow2.modified_at >= escrow1.modified_at, "modified_at should be updated");
+    assert!(
+        escrow2.modified_at >= escrow1.modified_at,
+        "modified_at should be updated"
+    );
 }

@@ -11,8 +11,9 @@ use std::thread;
 #[test]
 fn test_sql_injection_protection_merchant_id() {
     // Attempt SQL injection
-    assert!(BalanceReconciliation::validate_merchant_id("merchant'; DROP TABLE merchants; --")
-        .is_err());
+    assert!(
+        BalanceReconciliation::validate_merchant_id("merchant'; DROP TABLE merchants; --").is_err()
+    );
     assert!(BalanceReconciliation::validate_merchant_id("merchant\" OR \"1\"=\"1").is_err());
     assert!(BalanceReconciliation::validate_merchant_id("merchant\x00test").is_err());
 }
@@ -35,10 +36,13 @@ fn test_command_injection_protection() {
 #[test]
 fn test_xss_protection_in_ids() {
     // Attempt XSS patterns (these should be rejected due to character restrictions)
-    assert!(BalanceReconciliation::validate_merchant_id("merchant<script>alert(1)</script>")
-        .is_err());
-    assert!(BalanceReconciliation::validate_invoice_id("invoice&lt;img src=x onerror=alert(1)&gt;")
-        .is_err());
+    assert!(
+        BalanceReconciliation::validate_merchant_id("merchant<script>alert(1)</script>").is_err()
+    );
+    assert!(BalanceReconciliation::validate_invoice_id(
+        "invoice&lt;img src=x onerror=alert(1)&gt;"
+    )
+    .is_err());
 }
 
 #[test]
@@ -52,7 +56,9 @@ fn test_authorization_hardening() {
     assert!(reconciliation.verify_authorization("short").is_err());
 
     // Valid authorization
-    assert!(reconciliation.verify_authorization("valid-api-key-1234567890").is_ok());
+    assert!(reconciliation
+        .verify_authorization("valid-api-key-1234567890")
+        .is_ok());
 }
 
 #[test]
@@ -123,10 +129,7 @@ fn test_concurrent_reconciliation_prevention() {
 
     // Attempt to start second one while first is running
     let result = reconciliation.start_reconciliation("api-key-2", 12346);
-    assert!(matches!(
-        result,
-        Err(ReconciliationError::AlreadyRunning)
-    ));
+    assert!(matches!(result, Err(ReconciliationError::AlreadyRunning)));
 
     // Complete first reconciliation
     assert!(reconciliation.complete_reconciliation(&report_id_1).is_ok());
@@ -491,7 +494,9 @@ fn test_high_load_concurrent_balance_updates() {
         let handle = thread::spawn(move || {
             for j in 0..50 {
                 let key = format!("invoice-{}-merchant-{}", i, j);
-                assert!(recon.set_indexed_balance(key.clone(), (i * 100 + j) as i64).is_ok());
+                assert!(recon
+                    .set_indexed_balance(key.clone(), (i * 100 + j) as u64)
+                    .is_ok());
                 let _ = recon.get_indexed_balance(&key);
             }
         });
@@ -536,8 +541,16 @@ fn test_high_load_concurrent_starts_and_completions() {
         }
     }
 
-    // At most one reconciliation can be started at a time
-    assert!(successful <= 1);
+    // At least one run must start and complete; sequential restarts after a
+    // completion are allowed, but no run may still be flagged as running.
+    assert!(
+        successful >= 1,
+        "at least one reconciliation should complete"
+    );
+    assert!(
+        !reconciliation.is_running(),
+        "no reconciliation may remain flagged as running after completions"
+    );
 }
 
 #[test]
@@ -548,7 +561,9 @@ fn test_authorization_edge_cases() {
     assert!(reconciliation.verify_authorization("          ").is_err());
 
     // Control characters must be rejected
-    assert!(reconciliation.verify_authorization("valid-api-key\x00-1234567890").is_err());
+    assert!(reconciliation
+        .verify_authorization("valid-api-key\x00-1234567890")
+        .is_err());
 
     // Extremely long authorization must not panic
     let long_key = "a".repeat(10_000);
@@ -563,17 +578,46 @@ fn test_extreme_balance_values() {
         .start_reconciliation("api-key", 12345)
         .unwrap();
 
-    // Extreme values must not panic and must compute a difference without overflow
+    // Extreme values must not panic and must compute a difference without
+    // silent truncation: differences that fit the i64 wire format are
+    // accepted, differences that do not fit fail closed with AmountOverflow.
     assert!(reconciliation
         .add_discrepancy(
             &report_id,
             "invoice-1".to_string(),
             "merchant-1".to_string(),
-            i64::MAX,
-            i64::MIN,
+            i64::MAX as u64,
+            0,
         )
         .is_ok());
 
     let report = reconciliation.get_report(&report_id).unwrap();
-    assert_eq!(report.discrepancy_count, 1);
+    assert_eq!(report.discrepancies.last().unwrap().difference, i64::MAX);
+
+    // Negative extreme difference is representable as well.
+    assert!(reconciliation
+        .add_discrepancy(
+            &report_id,
+            "invoice-2".to_string(),
+            "merchant-1".to_string(),
+            0,
+            i64::MAX as u64,
+        )
+        .is_ok());
+
+    // Out-of-range difference (u64::MAX vs 0) must fail closed instead of
+    // truncating into the i64 difference field.
+    assert!(matches!(
+        reconciliation.add_discrepancy(
+            &report_id,
+            "invoice-3".to_string(),
+            "merchant-1".to_string(),
+            u64::MAX,
+            0,
+        ),
+        Err(ReconciliationError::AmountOverflow(_))
+    ));
+
+    let report = reconciliation.get_report(&report_id).unwrap();
+    assert_eq!(report.discrepancy_count, 2);
 }

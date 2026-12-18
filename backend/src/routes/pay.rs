@@ -5,6 +5,8 @@ use axum::{
     Json,
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
 use crate::extractors::ValidatedBody;
 use crate::idempotency::IdempotencyStore;
 use crate::types::{ErrorResponse, PayRequest};
@@ -15,14 +17,16 @@ fn validate_stellar_pubkey(key: &str) -> Result<(), String> {
     if !key.starts_with('G') || key.len() != 56 {
         return Err("Invalid Stellar public key format".to_string());
     }
-    
+
     // Check if it contains only valid base32 characters
-    if !key.chars().skip(1).all(|c| {
-        matches!(c, 'A'..='Z' | '2'..='7')
-    }) {
+    if !key
+        .chars()
+        .skip(1)
+        .all(|c| matches!(c, 'A'..='Z' | '2'..='7'))
+    {
         return Err("Invalid Stellar public key characters".to_string());
     }
-    
+
     Ok(())
 }
 
@@ -32,17 +36,18 @@ fn validate_signed_xdr(xdr: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("Signed XDR must not be empty".to_string());
     }
-    
-    // XDR should be base64 encoded; validate it can be decoded
-    if let Err(_) = base64::decode(trimmed) {
-        return Err("Signed XDR must be valid base64".to_string());
-    }
-    
-    // Check reasonable size bounds (XDR envelopes are typically < 10KB)
+
+    // Reject oversized payloads before decoding so the size bound is the
+    // first, fail-closed check an attacker-controlled input hits.
     if trimmed.len() > 20_000 {
         return Err("Signed XDR exceeds maximum size".to_string());
     }
-    
+
+    // XDR is base64 encoded; validate it decodes cleanly.
+    if BASE64.decode(trimmed).is_err() {
+        return Err("Signed XDR must be valid base64".to_string());
+    }
+
     Ok(())
 }
 
@@ -126,7 +131,10 @@ pub async fn pay_invoice(
     }
 
     // ── Process the payment ──────────────────────────────────────────────────
-    let result = state.client.pay_invoice(id, &body.payer, &body.signed_xdr).await;
+    let result = state
+        .client
+        .pay_invoice(id, &body.payer, &body.signed_xdr)
+        .await;
 
     let (status, response_body) = match result {
         Ok(resp) => (StatusCode::OK, serde_json::json!(resp)),
@@ -157,7 +165,12 @@ pub async fn pay_invoice(
     if let Some(ref key) = idem_key {
         let store_key = IdempotencyStore::make_key("pay", id, key);
         let payload_hash = IdempotencyStore::hash_payload(&body_json_obj);
-        state.idempotency.insert(store_key, status.as_u16(), response_body.clone(), payload_hash);
+        state.idempotency.insert(
+            store_key,
+            status.as_u16(),
+            response_body.clone(),
+            payload_hash,
+        );
     }
 
     (status, Json(response_body)).into_response()
@@ -166,7 +179,6 @@ pub async fn pay_invoice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::idempotency::IdempotencyStore;
     use crate::routes::invoices::get_invoice;
     use crate::soroban::SorobanClient;
     use axum::{
@@ -175,17 +187,13 @@ mod tests {
     };
     use axum_test::TestServer;
     use std::sync::Arc;
-    use std::time::Duration;
 
     fn make_app() -> Router {
-        let state = AppState {
-            client: Arc::new(SorobanClient::new(
-                "http://127.0.0.1:19999/soroban/rpc".to_string(),
-                "CONTRACT_ID".to_string(),
-                "https://horizon.stellar.org".to_string(),
-            )),
-            idempotency: IdempotencyStore::new(Duration::from_secs(86_400)),
-        };
+        let state = AppState::with_client(Arc::new(SorobanClient::new(
+            "http://127.0.0.1:19999/soroban/rpc".to_string(),
+            "CONTRACT_ID".to_string(),
+            "https://horizon.stellar.org".to_string(),
+        )));
         Router::new()
             .route("/invoices/:id", get(get_invoice))
             .route("/invoices/:id/pay", post(pay_invoice))
@@ -226,8 +234,8 @@ mod tests {
         let resp = server
             .post("/invoices/1/pay")
             .json(&serde_json::json!({
-                "payer": "GPAYER0000000000000000000000000000000000000000000000000000",
-                "signed_xdr": "AAAA=="
+                "payer": "GPAYER22222222222222222222222222222222222222222222222222",
+                "signed_xdr": "AAAA"
             }))
             .await;
         assert!(
@@ -242,13 +250,16 @@ mod tests {
     async fn test_same_idempotency_key_returns_cached_response() {
         let server = TestServer::new(make_app()).unwrap();
         let payload = serde_json::json!({
-            "payer": "GPAYER0000000000000000000000000000000000000000000000000000",
-            "signed_xdr": "AAAA=="
+            "payer": "GPAYER22222222222222222222222222222222222222222222222222",
+            "signed_xdr": "AAAA"
         });
 
         let resp1 = server
             .post("/invoices/1/pay")
-            .add_header("Idempotency-Key".parse().unwrap(), "pay-key-abc".parse().unwrap())
+            .add_header(
+                "Idempotency-Key".parse().unwrap(),
+                "pay-key-abc".parse().unwrap(),
+            )
             .json(&payload)
             .await;
 
@@ -257,7 +268,10 @@ mod tests {
 
         let resp2 = server
             .post("/invoices/1/pay")
-            .add_header("Idempotency-Key".parse().unwrap(), "pay-key-abc".parse().unwrap())
+            .add_header(
+                "Idempotency-Key".parse().unwrap(),
+                "pay-key-abc".parse().unwrap(),
+            )
             .json(&payload)
             .await;
 

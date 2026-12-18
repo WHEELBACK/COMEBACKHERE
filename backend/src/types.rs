@@ -46,7 +46,7 @@ pub struct InvoiceResponse {
 /// JSON parsers handle u64 safely without precision loss (u64 max ~18.4e18, safe in JSON).
 /// For amounts with decimal places, include all decimals in the integer representation
 /// (e.g., USDC amount of 100.50 USD is represented as 100_500_000 stroops for 6 decimals).
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct CreateInvoiceRequest {
     /// The Stellar public key of the merchant creating the invoice (G…).
     pub merchant: String,
@@ -71,7 +71,7 @@ pub struct CreateInvoiceResponse {
 }
 
 /// Request body for POST /invoices/:id/pay
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct PayRequest {
     /// The Stellar public key of the payer (G…).
     pub payer: String,
@@ -87,7 +87,7 @@ pub struct PayResponse {
 }
 
 /// Request body for POST /invoices/:id/cancel
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct CancelRequest {
     /// The Stellar public key of the merchant (G…).
     pub merchant: String,
@@ -103,7 +103,7 @@ pub struct CancelResponse {
 }
 
 /// Request body for POST /invoices/:id/refund
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct RefundRequest {
     /// The Stellar public key of the payer/customer (G…).
     pub payer: String,

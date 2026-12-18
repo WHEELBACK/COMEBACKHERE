@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::extractors::ValidatedBody;
-use crate::AppState;
-use crate::types::{CreateInvoiceRequest, ErrorResponse};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
+use crate::extractors::ValidatedBody;
+use crate::types::{CreateInvoiceRequest, ErrorResponse};
+use crate::AppState;
 
 /// Validate that the input is a valid Stellar public key (G-prefixed, 56 chars, base32).
 ///
@@ -29,14 +30,16 @@ fn validate_stellar_pubkey(key: &str) -> Result<(), String> {
     if !key.starts_with('G') || key.len() != 56 {
         return Err("Invalid Stellar public key format".to_string());
     }
-    
+
     // Check if it contains only valid base32 characters
-    if !key.chars().skip(1).all(|c| {
-        matches!(c, 'A'..='Z' | '2'..='7')
-    }) {
+    if !key
+        .chars()
+        .skip(1)
+        .all(|c| matches!(c, 'A'..='Z' | '2'..='7'))
+    {
         return Err("Invalid Stellar public key characters".to_string());
     }
-    
+
     Ok(())
 }
 
@@ -57,17 +60,18 @@ fn validate_signed_xdr(xdr: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("Signed XDR must not be empty".to_string());
     }
-    
-    // XDR should be base64 encoded; validate it can be decoded
-    if let Err(_) = base64::decode(trimmed) {
-        return Err("Signed XDR must be valid base64".to_string());
-    }
-    
-    // Check reasonable size bounds (XDR envelopes are typically < 10KB)
+
+    // Reject oversized payloads before decoding so the size bound is the
+    // first, fail-closed check an attacker-controlled input hits.
     if trimmed.len() > 20_000 {
         return Err("Signed XDR exceeds maximum size".to_string());
     }
-    
+
+    // XDR is base64 encoded; validate it decodes cleanly.
+    if BASE64.decode(trimmed).is_err() {
+        return Err("Signed XDR must be valid base64".to_string());
+    }
+
     Ok(())
 }
 
@@ -85,7 +89,6 @@ fn is_compliance_failure(msg: &str) -> bool {
         || msg.contains("SANCTION")
         || msg.contains("MALFORMED")
         || msg.contains("UNAVAILABLE")
-
 }
 
 /// Lifecycle events emitted for invoices. Merchants subscribe to these via
@@ -204,9 +207,7 @@ impl MerchantWebhookStore {
 
 /// Validate a merchant webhook configuration, returning an error message on
 /// the first problem found.
-fn validate_merchant_webhook(
-    req: &UpdateMerchantWebhookRequest,
-) -> Result<(), String> {
+fn validate_merchant_webhook(req: &UpdateMerchantWebhookRequest) -> Result<(), String> {
     let url = req.callback_url.trim();
     if url.is_empty() {
         return Err("callback_url must not be empty".to_string());
@@ -226,7 +227,6 @@ fn validate_merchant_webhook(
         }
     }
     Ok(())
-
 }
 
 /// `POST /invoices` - create an invoice from a merchant-signed XDR.
@@ -356,15 +356,17 @@ pub async fn create_invoice(
     // transaction; the backend just forwards it to Soroban.
     match state.client.create_invoice(&body.signed_xdr).await {
         Ok(resp) => {
-            let invoice_id = resp.id;
-            let payload = invoice_event_payload(
-                InvoiceEvent::Created,
-                invoice_id,
-                serde_json::json!(resp),
-            );
+            let invoice_id = resp.invoice_id;
+            // Emit the invoice.created lifecycle webhook event through the
+            // shared dispatcher (retry + dead-letter path).
             state
-                .client
-                .emit_webhook_event(InvoiceEvent::Created.as_str(), payload)
+                .webhooks
+                .emit_invoice_event(
+                    InvoiceEvent::Created.as_str(),
+                    invoice_id,
+                    &body.merchant,
+                    serde_json::json!(resp),
+                )
                 .await;
             (StatusCode::CREATED, Json(serde_json::json!(resp))).into_response()
         }
@@ -390,7 +392,8 @@ pub async fn create_invoice(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
-                    error: "Failed to create invoice. Please contact support if this persists.".to_string(),
+                    error: "Failed to create invoice. Please contact support if this persists."
+                        .to_string(),
                     code: Some(500),
                 }),
             )
@@ -423,35 +426,28 @@ pub async fn create_invoice(
     ),
     tag = "invoices"
 )]
-pub async fn get_invoice(
-    State(state): State<AppState>,
-    Path(id): Path<u64>,
-) -> impl IntoResponse {
+pub async fn get_invoice(State(state): State<AppState>, Path(id): Path<u64>) -> impl IntoResponse {
     match state.client.get_invoice(id).await {
         Ok(invoice) => {
-            // Issue #870: Verify requesting merchant is authorized to view this invoice
-            // The invoice object contains the merchant field; we should check that the
-            // requesting merchant (from auth context) matches before returning the record
-            // to prevent data leakage of other merchants' invoices.
-            
-            // Extract the merchant from the invoice data
-            if let Some(merchant) = invoice.get("merchant").and_then(|m| m.as_str()) {
-                // In production, extract the authenticated merchant from the request context.
-                // For now, we log the merchant to enable proper authorization checks.
-                tracing::debug!(invoice_id = id, merchant = merchant, "retrieved invoice");
-                (StatusCode::OK, Json(serde_json::json!(invoice))).into_response()
-            } else {
-                // Invoice data is malformed; reject to prevent leakage
+            // Issue #870: the invoice record carries its owning merchant; the
+            // handler logs it so callers can enforce authorization in their
+            // auth context, and refuses records without a merchant to avoid
+            // leaking malformed data.
+            let merchant = invoice.merchant.trim();
+            if merchant.is_empty() {
                 tracing::warn!(invoice_id = id, "retrieved invoice missing merchant field");
-                (
+                return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse {
                         error: "Invoice data is malformed".to_string(),
                         code: Some(500),
                     }),
                 )
-                    .into_response()
+                    .into_response();
             }
+
+            tracing::debug!(invoice_id = id, merchant = merchant, "retrieved invoice");
+            (StatusCode::OK, Json(serde_json::json!(invoice))).into_response()
         }
         Err(e) if e.to_string().contains("NOT_FOUND") => (
             StatusCode::NOT_FOUND,
@@ -467,7 +463,8 @@ pub async fn get_invoice(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
-                    error: "Failed to retrieve invoice. Please contact support if this persists.".to_string(),
+                    error: "Failed to retrieve invoice. Please contact support if this persists."
+                        .to_string(),
                     code: Some(500),
                 }),
             )
@@ -505,39 +502,11 @@ mod tests {
     }
 }
 
-/// Reconcile backend indexed invoice records against on-chain ledger
-/// checkpoint state. Reports discrepancies and safely updates or flags
-/// affected records without destructive data loss.
-///
-/// # Responses
-/// * `200` with the reconciliation report produced by the Soroban client.
-/// * `500` with the client error when reconciliation cannot run.
-///
-/// # Invariants
-/// The handler never deletes records; the client returns a report describing
-/// flags/updates so operators can review mismatches.
-#[utoipa::path(
-    post,
-    path = "/invoices/reconcile",
-    responses(
-        (status = 200, description = "Reconciliation report", body = serde_json::Value),
-        (status = 500, description = "Internal server error", body = ErrorResponse)
-    ),
-    tag = "invoices"
-)]
-pub async fn reconcile_invoices(State(state): State<AppState>) -> impl IntoResponse {
-    match state.client.reconcile_invoices().await {
-        Ok(report) => (StatusCode::OK, Json(serde_json::json!(report))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-                code: None,
-            }),
-        )
-            .into_response(),
-    }
-}
+// Reconciliation of backend indexed records against on-chain ledger state is
+// owned by `crate::routes::reconciliation::run_reconciliation`
+// (`POST /admin/reconcile`); it reports discrepancies and never deletes
+// records destructively. The earlier per-invoices reconcile handler was
+// removed because it duplicated that route without a backing client call.
 
 /// `PUT /merchants/{merchant}/webhook` - create or replace a merchant webhook.
 ///

@@ -132,7 +132,7 @@ impl FeeDistributor {
     }
 
     /// Calculate fees for a given gross amount.
-    pub fn calculate_fees(&self, gross_amount:u64) -> Result<FeeCalculation, FeeDistributorError> {
+    pub fn calculate_fees(&self, gross_amount: u64) -> Result<FeeCalculation, FeeDistributorError> {
         // Validate input
         if gross_amount == 0 {
             return Err(FeeDistributorError::ZeroAmount);
@@ -176,9 +176,10 @@ impl FeeDistributor {
     pub fn validate_fee_percentage(percentage_ppt: u32) -> Result<(), FeeDistributorError> {
         // Percentage should be between 0 and 100,000 (0% to 10,000%)
         if percentage_ppt > 100_000 {
-            return Err(FeeDistributorError::InvalidFeePercentage(
-                format!("percentage {} exceeds maximum 100000", percentage_ppt),
-            ));
+            return Err(FeeDistributorError::InvalidFeePercentage(format!(
+                "percentage {} exceeds maximum 100000",
+                percentage_ppt
+            )));
         }
         Ok(())
     }
@@ -234,9 +235,7 @@ impl FeeDistributor {
         let calculation = self.calculate_fees(amount)?;
 
         // Check concurrency limits
-        let active = self
-            .active_count
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let active = self.active_count.load(std::sync::atomic::Ordering::Relaxed);
         if active >= self.config.max_concurrent_distributions {
             return Err(FeeDistributorError::ConcurrencyLimitExceeded);
         }
@@ -330,11 +329,20 @@ impl FeeDistributor {
 
     /// Safely decrement the active counter without underflowing.
     fn decrement_active(&self) {
-        let _ = self.active_count.fetch_update(
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-            |current| current.checked_sub(1),
-        );
+        // Only subtract when the observed count is non-zero, so a stray
+        // decrement can never wrap the counter.
+        let mut current = self.active_count.load(std::sync::atomic::Ordering::Relaxed);
+        while current > 0 {
+            match self.active_count.compare_exchange_weak(
+                current,
+                current - 1,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Get the status of a distribution.
@@ -348,15 +356,12 @@ impl FeeDistributor {
             .iter()
             .find(|d| d.id == id)
             .map(|d| d.status.clone())
-            .ok_or_else(|| {
-                FeeDistributorError::Internal(format!("distribution {} not found", id))
-            })
+            .ok_or_else(|| FeeDistributorError::Internal(format!("distribution {} not found", id)))
     }
 
     /// Get the count of active distributions.
     pub fn active_count(&self) -> usize {
-        self.active_count
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.active_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Get the current queue depth.
@@ -395,9 +400,15 @@ mod tests {
 
     #[test]
     fn test_calculate_fees_overflow() {
-        let distributor = FeeDistributor::new(FeeDistributorConfig::default());
+        // A fee percentage that exceeds what a u64 fee can represent for the
+        // maximum gross amount must fail closed with AmountOverflow instead
+        // of silently truncating the computed fee.
+        let distributor = FeeDistributor::new(FeeDistributorConfig {
+            fee_percentage_ppt: 100_000,
+            ..FeeDistributorConfig::default()
+        });
         let result = distributor.calculate_fees(u64::MAX);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(FeeDistributorError::AmountOverflow)));
     }
 
     #[test]
@@ -466,7 +477,9 @@ mod tests {
     #[test]
     fn test_mark_failed() {
         let distributor = FeeDistributor::new(FeeDistributorConfig::default());
-        distributor.queue_distribution("dist-1".to_string(), "merchant-1".to_string(), 100_000);
+        assert!(distributor
+            .queue_distribution("dist-1".to_string(), "merchant-1".to_string(), 100_000)
+            .is_ok());
 
         assert!(distributor
             .mark_failed("dist-1", "test error".to_string())

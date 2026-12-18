@@ -1,9 +1,4 @@
-use axum::{
-    extract::Request,
-    http::HeaderMap,
-    middleware::Next,
-    response::Response,
-};
+use axum::{extract::Request, http::HeaderMap, middleware::Next, response::Response};
 use uuid::Uuid;
 
 const CORRELATION_ID_HEADER: &str = "X-Correlation-ID";

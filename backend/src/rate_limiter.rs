@@ -225,17 +225,16 @@ where
 
         let now = Instant::now();
         let config = self.config;
-        let (allowed, remaining, retry_after_secs) = match self.store.try_check_and_record(
-            ip,
-            now,
-            config.window,
-            config.max_requests,
-        ) {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                return Box::pin(async move { Ok(build_rate_limit_unavailable_response()) });
-            }
-        };
+        let (allowed, remaining, retry_after_secs) =
+            match self
+                .store
+                .try_check_and_record(ip, now, config.window, config.max_requests)
+            {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    return Box::pin(async move { Ok(build_rate_limit_unavailable_response()) });
+                }
+            };
 
         // Compute the Unix timestamp when the current window resets.
         // We use wall-clock time so the header value is a real Unix timestamp.
@@ -276,7 +275,9 @@ fn extract_ip<B>(req: &Request<B>, trusted_proxies: &TrustedProxies) -> String {
     // Only honour X-Forwarded-For when the direct connection peer is a
     // configured trusted proxy; otherwise an attacker could spoof the header
     // to bypass per-IP rate limiting.
-    let peer_is_trusted = peer_ip.map(|ip| trusted_proxies.is_trusted(ip)).unwrap_or(false);
+    let peer_is_trusted = peer_ip
+        .map(|ip| trusted_proxies.is_trusted(ip))
+        .unwrap_or(false);
 
     if peer_is_trusted {
         if let Some(forwarded) = req
@@ -618,14 +619,33 @@ mod tests {
 
         // Two requests inside the window are allowed (max = 3).
         assert!(bucket.check_and_record(t0, window, 3).0);
-        assert!(bucket.check_and_record(t0 + Duration::from_millis(50), window, 3).0);
+        assert!(
+            bucket
+                .check_and_record(t0 + Duration::from_millis(50), window, 3)
+                .0
+        );
 
-        // A third request still inside the window fills the bucket → blocked.
-        assert!(!bucket.check_and_record(t0 + Duration::from_millis(60), window, 3).0);
+        // A third request still inside the window fills the bucket.
+        assert!(
+            bucket
+                .check_and_record(t0 + Duration::from_millis(60), window, 3)
+                .0
+        );
 
-        // After t0 + window, the first entries expire, so a slot frees up and
+        // The fourth request exceeds the limit → blocked.
+        assert!(
+            !bucket
+                .check_and_record(t0 + Duration::from_millis(70), window, 3)
+                .0
+        );
+
+        // After t0 + window, the earliest entries expire, slots free up and
         // the rolling window allows the request again.
-        assert!(bucket.check_and_record(t0 + Duration::from_millis(150), window, 3).0);
+        assert!(
+            bucket
+                .check_and_record(t0 + Duration::from_millis(150), window, 3)
+                .0
+        );
     }
 
     #[test]
@@ -668,7 +688,10 @@ mod tests {
             .expect("X-RateLimit-Limit header must be present")
             .to_str()
             .expect("must be ASCII");
-        assert_eq!(limit, "5", "X-RateLimit-Limit must equal the configured max");
+        assert_eq!(
+            limit, "5",
+            "X-RateLimit-Limit must equal the configured max"
+        );
     }
 
     #[tokio::test]
@@ -831,13 +854,42 @@ mod tests {
 
     #[tokio::test]
     async fn test_concurrent_requests_share_rate_limit_per_ip() {
-        let server = make_server(5, 60);
+        // axum-test futures are not `Send`, so true concurrency is exercised
+        // against a real bound server with `reqwest` clients spawned on
+        // separate tasks. Every request originates from 127.0.0.1 and the
+        // store is shared through the layer, so the per-IP budget is
+        // enforced across all eight concurrent requests.
+        let config = RateLimitConfig {
+            max_requests: 5,
+            window: Duration::from_secs(60),
+        };
+        let store = new_store();
+        let app = Router::new()
+            .route("/ping", get(|| async { "pong" }))
+            .layer(RateLimiterLayer::new(store, config));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local address");
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test server should serve");
+        });
+
+        let url = format!("http://{addr}/ping");
         let mut handles = vec![];
 
-        // Spawn 8 concurrent tasks from the same IP, limit is 5.
+        // Spawn 8 concurrent requests from the same IP, limit is 5.
         for _ in 0..8 {
-            let server = server.clone();
-            let handle = tokio::spawn(async move { server.get("/ping").await });
+            let url = url.clone();
+            let handle = tokio::spawn(async move {
+                reqwest::get(&url)
+                    .await
+                    .expect("request should complete")
+                    .status()
+            });
             handles.push(handle);
         }
 
@@ -845,8 +897,8 @@ mod tests {
         let mut blocked_count = 0;
 
         for handle in handles {
-            let resp = handle.await.expect("task should complete");
-            if resp.status_code() == StatusCode::TOO_MANY_REQUESTS {
+            let status = handle.await.expect("task should complete");
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 blocked_count += 1;
             } else {
                 allowed_count += 1;
@@ -854,8 +906,14 @@ mod tests {
         }
 
         // With limit of 5, exactly 5 should pass and 3 should be blocked.
-        assert_eq!(allowed_count, 5, "exactly 5 concurrent requests should be allowed");
-        assert_eq!(blocked_count, 3, "exactly 3 concurrent requests should be blocked");
+        assert_eq!(
+            allowed_count, 5,
+            "exactly 5 concurrent requests should be allowed"
+        );
+        assert_eq!(
+            blocked_count, 3,
+            "exactly 3 concurrent requests should be blocked"
+        );
     }
 
     #[tokio::test]
@@ -901,7 +959,12 @@ mod tests {
         }));
 
         let err = store
-            .try_check_and_record("127.0.0.1".to_string(), Instant::now(), Duration::from_secs(60), 10)
+            .try_check_and_record(
+                "127.0.0.1".to_string(),
+                Instant::now(),
+                Duration::from_secs(60),
+                10,
+            )
             .expect_err("poisoned lock should return typed error instead of panicking");
         assert_eq!(err, RateLimitLockError);
     }

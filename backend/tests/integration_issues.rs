@@ -4,11 +4,11 @@
 //! 3. Balance-reconciliation security hardening
 //! 4. Fee-distributor comprehensive validation
 
-use comebackhere_backend::fee_distributor::{
-    FeeDistributor, FeeDistributorConfig, FeeDistributorError, DistributionStatus,
-};
 use comebackhere_backend::balance_reconciliation::{
-    BalanceReconciliation, ReconciliationConfig, ReconciliationError, ReconciliationStatus,
+    BalanceReconciliation, ReconciliationConfig, ReconciliationStatus,
+};
+use comebackhere_backend::fee_distributor::{
+    FeeDistributor, FeeDistributorConfig, FeeDistributorError,
 };
 
 // ─── Issue #1: Fee-Distributor Edge-Case Error Handling ──────────────────
@@ -61,9 +61,7 @@ fn issue_1_fee_distributor_overflow_edge_case() {
     );
 
     // Edge case: near-maximum amounts
-    let result = distributor.calculate_fees(u64::MAX / 2);
-    if result.is_ok() {
-        let calc = result.unwrap();
+    if let Ok(calc) = distributor.calculate_fees(u64::MAX / 2) {
         assert!(calc.fee_amount <= calc.gross_amount);
         assert_eq!(calc.net_amount + calc.fee_amount, calc.gross_amount);
     }
@@ -353,7 +351,9 @@ fn integration_fee_distributor_and_balance_reconciliation() {
         .start_reconciliation("api-key", 50000)
         .unwrap();
 
-    balance_reconciliation.complete_reconciliation(&report_id).ok();
+    balance_reconciliation
+        .complete_reconciliation(&report_id)
+        .ok();
 
     let report = balance_reconciliation.get_report(&report_id).unwrap();
     assert_eq!(report.status, ReconciliationStatus::Completed);
