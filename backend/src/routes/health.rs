@@ -128,13 +128,12 @@ mod tests {
     /// Start the backend's health route against mock dependencies and return
     /// the backend's bound address.
     async fn spawn_health_server(client: Arc<SorobanClient>) -> SocketAddr {
-        use crate::idempotency::IdempotencyStore;
-        use std::time::Duration;
-
-        let state = crate::AppState {
-            client,
-            idempotency: IdempotencyStore::new(Duration::from_secs(86_400)),
-        };
+        let mut state = crate::AppState::new(
+            "http://127.0.0.1:19999/soroban/rpc".to_string(),
+            "CONTRACT_ID".to_string(),
+            "https://horizon.stellar.org".to_string(),
+        );
+        state.client = client;
         let app = Router::new()
             .route("/health/rpc", get(get_rpc_health))
             .with_state(state);

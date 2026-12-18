@@ -831,31 +831,51 @@ mod tests {
 
     #[tokio::test]
     async fn test_concurrent_requests_share_rate_limit_per_ip() {
-        let server = make_server(5, 60);
-        let mut handles = vec![];
+        // All servers share one bucket store; `TestServer` itself is not
+        // `Sync`, so each task owns its server while contention happens on the
+        // store exactly as it does in production.
+        let store = new_store();
+        let config = RateLimitConfig {
+            max_requests: 5,
+            window: Duration::from_secs(60),
+        };
+        // `axum_test` request futures are not `Send`, so drive the concurrent
+        // tasks on a `LocalSet` (the `#[tokio::test]` runtime is current-thread).
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut handles = vec![];
 
-        // Spawn 8 concurrent tasks from the same IP, limit is 5.
-        for _ in 0..8 {
-            let server = server.clone();
-            let handle = tokio::spawn(async move { server.get("/ping").await });
-            handles.push(handle);
-        }
+                // Spawn 8 concurrent tasks from the same IP, limit is 5.
+                for _ in 0..8 {
+                    let layer = RateLimiterLayer::new(store.clone(), config);
+                    let app = Router::new()
+                        .route("/ping", get(|| async { "pong" }))
+                        .layer(layer);
+                    handles.push(tokio::task::spawn_local(async move {
+                        TestServer::new(app)
+                            .expect("test server should start")
+                            .get("/ping")
+                            .await
+                    }));
+                }
 
-        let mut allowed_count = 0;
-        let mut blocked_count = 0;
+                let mut allowed_count = 0;
+                let mut blocked_count = 0;
 
-        for handle in handles {
-            let resp = handle.await.expect("task should complete");
-            if resp.status_code() == StatusCode::TOO_MANY_REQUESTS {
-                blocked_count += 1;
-            } else {
-                allowed_count += 1;
-            }
-        }
+                for handle in handles {
+                    let resp = handle.await.expect("task should complete");
+                    if resp.status_code() == StatusCode::TOO_MANY_REQUESTS {
+                        blocked_count += 1;
+                    } else {
+                        allowed_count += 1;
+                    }
+                }
 
-        // With limit of 5, exactly 5 should pass and 3 should be blocked.
-        assert_eq!(allowed_count, 5, "exactly 5 concurrent requests should be allowed");
-        assert_eq!(blocked_count, 3, "exactly 3 concurrent requests should be blocked");
+                // With limit of 5, exactly 5 should pass and 3 should be blocked.
+                assert_eq!(allowed_count, 5, "exactly 5 concurrent requests should be allowed");
+                assert_eq!(blocked_count, 3, "exactly 3 concurrent requests should be blocked");
+            })
+            .await;
     }
 
     #[tokio::test]

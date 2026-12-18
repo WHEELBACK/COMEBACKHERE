@@ -440,6 +440,7 @@ impl Default for EscrowAdapter {
 }
 
 /// RAII guard to automatically decrement concurrent operation counter
+#[derive(Debug)]
 struct OperationGuard {
     counter: Arc<AtomicU64>,
 }

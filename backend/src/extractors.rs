@@ -70,6 +70,7 @@ fn payload_too_large() -> Response {
 ///     ValidatedBody(body): ValidatedBody<PayRequest>,
 /// ) -> impl IntoResponse { /* … */ }
 /// ```
+#[derive(Debug)]
 pub struct ValidatedBody<T>(pub T);
 
 #[async_trait]

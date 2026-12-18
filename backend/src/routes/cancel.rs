@@ -234,15 +234,12 @@ mod tests {
     use tokio::net::TcpListener;
 
     fn make_app() -> Router {
-        let state = AppState {
-            client: Arc::new(SorobanClient::new(
-                "http://127.0.0.1:19999/soroban/rpc".to_string(),
-                "CONTRACT_ID".to_string(),
-                "https://horizon.stellar.org".to_string(),
-            )),
-            idempotency: IdempotencyStore::new(Duration::from_secs(86_400)),
-            webhooks: crate::webhooks::WebhookDispatcher::disabled(),
-        };
+        let mut state = AppState::new(
+            "http://127.0.0.1:19999/soroban/rpc".to_string(),
+            "CONTRACT_ID".to_string(),
+            "https://horizon.stellar.org".to_string(),
+        );
+        state.webhooks = Arc::new(crate::webhooks::WebhookDispatcher::disabled());
         Router::new()
             .route("/invoices/:id", get(get_invoice))
             .route("/invoices/:id/pay", post(pay_invoice))
@@ -307,15 +304,13 @@ mod tests {
     }
 
     fn make_state(rpc_addr: &str) -> AppState {
-        AppState {
-            client: Arc::new(SorobanClient::new(
-                rpc_addr.to_string(),
-                "CONTRACT_ID".to_string(),
-                rpc_addr.to_string(),
-            )),
-            idempotency: IdempotencyStore::new(Duration::from_secs(86_400)),
-            webhooks: crate::webhooks::WebhookDispatcher::disabled(),
-        }
+        let mut state = AppState::new(
+            rpc_addr.to_string(),
+            "CONTRACT_ID".to_string(),
+            rpc_addr.to_string(),
+        );
+        state.webhooks = Arc::new(crate::webhooks::WebhookDispatcher::disabled());
+        state
     }
 
     #[tokio::test]
@@ -418,17 +413,14 @@ mod tests {
         let captured: Arc<Mutex<Vec<WebhookEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = captured.clone();
 
-        let state = AppState {
-            client: Arc::new(SorobanClient::new(
-                format!("http://{}/soroban/rpc", rpc_addr),
-                "CONTRACT_ID".to_string(),
-                format!("http://{}", rpc_addr),
-            )),
-            idempotency: IdempotencyStore::new(Duration::from_secs(86_400)),
-            webhooks: WebhookDispatcher::with_sink(Arc::new(move |event| {
-                sink.lock().unwrap().push(event);
-            })),
-        };
+        let mut state = AppState::new(
+            format!("http://{}/soroban/rpc", rpc_addr),
+            "CONTRACT_ID".to_string(),
+            format!("http://{}", rpc_addr),
+        );
+        state.webhooks = Arc::new(WebhookDispatcher::with_sink(Arc::new(move |event| {
+            sink.lock().unwrap().push(event);
+        })));
 
         let app = Router::new()
             .route("/invoices/:id/cancel", post(cancel_invoice))

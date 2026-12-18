@@ -113,11 +113,12 @@ impl IdempotencyStore {
             }
         }
         self.inner
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| CachedResponse {
                 status: 0,
                 body: serde_json::Value::Null,
                 recorded_at: Instant::now(),
+                payload_hash: String::new(),
             })
             .recorded_at
             .elapsed()
@@ -158,7 +159,7 @@ mod tests {
 
         // A fresh entry must survive until its TTL elapses.
         let fresh_key = "pay:1:fresh".to_string();
-        store.insert(fresh_key.clone(), 200, serde_json::json!({"ok": true}));
+        store.insert(fresh_key.clone(), 200, serde_json::json!({"ok": true}), String::new());
         assert!(store.inner.contains_key(&fresh_key));
 
         // Let a sweeper run past the TTL and confirm eviction happens on its
@@ -176,7 +177,7 @@ mod tests {
         let ttl = Duration::from_secs(60);
         let store = IdempotencyStore::new_with_sweep_interval(ttl, Duration::from_secs(3600));
 
-        store.insert("pay:2:live".to_string(), 200, serde_json::json!({"ok": true}));
+        store.insert("pay:2:live".to_string(), 200, serde_json::json!({"ok": true}), String::new());
         store.purge_expired();
         assert_eq!(store.inner.len(), 1);
     }
@@ -187,7 +188,7 @@ mod tests {
         let ttl = Duration::from_millis(20);
         let store = IdempotencyStore::new_with_sweep_interval(ttl, Duration::from_secs(3600));
 
-        store.insert("pay:3:stale".to_string(), 200, serde_json::json!({"ok": true}));
+        store.insert("pay:3:stale".to_string(), 200, serde_json::json!({"ok": true}), String::new());
         // Backdate the entry past its TTL.
         {
             let mut entry = store.inner.get_mut("pay:3:stale").unwrap();
