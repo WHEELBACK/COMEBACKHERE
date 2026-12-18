@@ -218,12 +218,19 @@ mod tests {
         }
     }
 
+    /// Verifies that [`ErrorResponse`] serializes to the expected JSON envelope.
+    ///
+    /// # Precondition
+    /// [`ErrorResponse`] must implement [`Serialize`] with fields `code` and `error`.
+    /// Any serialization failure is a programming error and surfaces as a test failure
+    /// with the original [`serde_json::Error`] preserved as context.
     #[test]
-    fn error_response_serializes_envelope() {
+    fn error_response_serializes_envelope() -> Result<(), Box<dyn std::error::Error>> {
         let body = serde_json::to_value(ErrorResponse::new("invalid_address", "bad"))
-            .expect("serialize");
+            .map_err(|e| format!("ErrorResponse serialization failed: {e}"))?;
         assert_eq!(body["code"], "invalid_address");
         assert_eq!(body["error"], "bad");
+        Ok(())
     }
 
     #[tokio::test]
@@ -253,5 +260,28 @@ mod tests {
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Regression test: validate_address must return a typed `Err` — not panic —
+    /// when the precondition (non-empty, length ≤ MAX_ADDRESS_LEN, ASCII-safe) is
+    /// violated.  This guards against any future regression that reintroduces a
+    /// panic-based assertion on the same code path.
+    #[test]
+    fn validate_address_returns_error_not_panic_on_violation() {
+        // Oversized input that would truncate any buffer-based implementation.
+        let oversized = "A".repeat(MAX_ADDRESS_LEN + 1);
+        let result = validate_address(Some(&oversized));
+        assert!(
+            result.is_err(),
+            "expected Err for oversized address, got Ok"
+        );
+
+        // Control-character injection — must not panic.
+        let injected = "addr\x00injected";
+        let result = validate_address(Some(injected));
+        assert!(
+            result.is_err(),
+            "expected Err for null-byte address, got Ok"
+        );
     }
 }

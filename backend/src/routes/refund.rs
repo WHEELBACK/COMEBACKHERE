@@ -303,9 +303,19 @@ mod tests {
             .with_state(state)
     }
 
+    /// Build a [`TestServer`] from `make_app()`, propagating construction errors
+    /// as typed `Box<dyn std::error::Error>` rather than panicking via `.unwrap()`.
+    ///
+    /// # Errors
+    /// Returns an error if [`TestServer`] fails to bind a local socket or
+    /// initialise the Axum router.
+    fn build_server() -> Result<TestServer, Box<dyn std::error::Error>> {
+        Ok(TestServer::new(make_app())?)
+    }
+
     #[tokio::test]
-    async fn test_refund_invoice_missing_body_returns_422() {
-        let server = TestServer::new(make_app()).unwrap();
+    async fn test_refund_invoice_missing_body_returns_422() -> Result<(), Box<dyn std::error::Error>> {
+        let server = build_server()?;
 
         // No JSON body → 415 Unsupported Media Type (no Content-Type header)
         // or 422 Unprocessable Entity (JSON Content-Type but invalid body)
@@ -316,11 +326,12 @@ mod tests {
             "expected 415 or 422, got {}",
             resp.status_code()
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_refund_invoice_malformed_body_returns_422() {
-        let server = TestServer::new(make_app()).unwrap();
+    async fn test_refund_invoice_malformed_body_returns_422() -> Result<(), Box<dyn std::error::Error>> {
+        let server = build_server()?;
 
         // Malformed (non-JSON) body → 422 Unprocessable Entity
         let resp = server
@@ -329,11 +340,12 @@ mod tests {
             .bytes(axum::body::Bytes::from_static(b"not-valid-json{{"))
             .await;
         assert_eq!(resp.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_refund_invoice_unreachable_rpc_returns_error() {
-        let server = TestServer::new(make_app()).unwrap();
+    async fn test_refund_invoice_unreachable_rpc_returns_error() -> Result<(), Box<dyn std::error::Error>> {
+        let server = build_server()?;
 
         let resp = server
             .post("/invoices/1/refund")
@@ -348,13 +360,14 @@ mod tests {
                 || resp.status_code() == StatusCode::FORBIDDEN
                 || resp.status_code() == StatusCode::UNPROCESSABLE_ENTITY
         );
+        Ok(())
     }
 
     /// Sending the same `Idempotency-Key` twice must return the cached response
     /// without re-submitting the transaction to Soroban (no double-refund).
     #[tokio::test]
-    async fn test_same_idempotency_key_returns_cached_response() {
-        let server = TestServer::new(make_app()).unwrap();
+    async fn test_same_idempotency_key_returns_cached_response() -> Result<(), Box<dyn std::error::Error>> {
+        let server = build_server()?;
         let payload = serde_json::json!({
             "payer": "GPAYER0000000000000000000000000000000000000000000000000000",
             "signed_xdr": "AAAA=="
@@ -382,12 +395,13 @@ mod tests {
             "Second request with same idempotency key must return same status");
         assert_eq!(resp2.text(), body1,
             "Second request with same idempotency key must return same body");
+        Ok(())
     }
 
     /// A different `Idempotency-Key` on the same invoice is treated as a new request.
     #[tokio::test]
-    async fn test_different_idempotency_key_is_independent() {
-        let server = TestServer::new(make_app()).unwrap();
+    async fn test_different_idempotency_key_is_independent() -> Result<(), Box<dyn std::error::Error>> {
+        let server = build_server()?;
         let payload = serde_json::json!({
             "payer": "GPAYER0000000000000000000000000000000000000000000000000000",
             "signed_xdr": "AAAA=="
@@ -408,5 +422,65 @@ mod tests {
 
         // Just assert it returned some valid HTTP response (not a server panic).
         assert!(resp.status_code().as_u16() >= 100);
+        Ok(())
     }
-}
+
+    // ── Negative unit tests for validate_stellar_pubkey ──────────────────────
+
+    /// Happy path: a well-formed G-prefixed 56-char base32 key succeeds.
+    #[test]
+    fn validate_stellar_pubkey_accepts_valid_key() {
+        let key = "GPAYER0000000000000000000000000000000000000000000000000000";
+        assert_eq!(key.len(), 56);
+        assert!(validate_stellar_pubkey(key).is_ok());
+    }
+
+    /// Failure branch: empty input must return Err, not panic.
+    #[test]
+    fn validate_stellar_pubkey_rejects_empty() {
+        let result = validate_stellar_pubkey("");
+        assert!(
+            result.is_err(),
+            "expected Err for empty key, got Ok"
+        );
+    }
+
+    /// Failure branch: missing G-prefix must return Err.
+    #[test]
+    fn validate_stellar_pubkey_rejects_non_g_prefix() {
+        // Same length as a valid key but starting with 'A'.
+        let key = "APAYER0000000000000000000000000000000000000000000000000000";
+        assert_eq!(key.len(), 56);
+        let result = validate_stellar_pubkey(key);
+        assert!(
+            result.is_err(),
+            "expected Err for non-G prefix, got Ok"
+        );
+    }
+
+    /// Failure branch: wrong length must return Err.
+    #[test]
+    fn validate_stellar_pubkey_rejects_wrong_length() {
+        // 55 chars (one short).
+        let short = "GPAYER000000000000000000000000000000000000000000000000000";
+        assert_eq!(short.len(), 55);
+        assert!(validate_stellar_pubkey(short).is_err());
+
+        // 57 chars (one long).
+        let long = "GPAYER00000000000000000000000000000000000000000000000000000";
+        assert_eq!(long.len(), 57);
+        assert!(validate_stellar_pubkey(long).is_err());
+    }
+
+    /// Failure branch: lowercase characters are invalid base32 and must return Err.
+    #[test]
+    fn validate_stellar_pubkey_rejects_invalid_base32_chars() {
+        // Replace a character with lowercase — invalid base32.
+        let key = "GpAYER0000000000000000000000000000000000000000000000000000";
+        assert_eq!(key.len(), 56);
+        let result = validate_stellar_pubkey(key);
+        assert!(
+            result.is_err(),
+            "expected Err for lowercase base32 char, got Ok"
+        );
+    }
