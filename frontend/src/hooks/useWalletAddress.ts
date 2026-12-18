@@ -7,20 +7,30 @@ import { useState, useEffect } from "react";
  * Polls every 5 seconds so the Sidebar updates if the user connects or
  * disconnects their wallet while the page is open.
  */
+interface FreighterPublicKeyApi {
+  getPublicKey?: () => Promise<string>;
+}
+
+interface WindowWithFreighter extends Window {
+  freighterApi?: FreighterPublicKeyApi;
+}
+
 export function useWalletAddress(): string | null {
   const [address, setAddress] = useState<string | null>(null);
 
   useEffect(() => {
     async function check() {
       try {
-        if (
-          typeof window === "undefined" ||
-          !(window as any).freighterApi?.getPublicKey
-        ) {
+        if (typeof window === "undefined") {
           setAddress(null);
           return;
         }
-        const key: string = await (window as any).freighterApi.getPublicKey();
+        const freighterApi = (window as WindowWithFreighter).freighterApi;
+        if (!freighterApi?.getPublicKey) {
+          setAddress(null);
+          return;
+        }
+        const key: string = await freighterApi.getPublicKey();
         setAddress(key || null);
       } catch {
         setAddress(null);
