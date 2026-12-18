@@ -28,18 +28,29 @@ function getStoredNetwork(): Network {
  * Get the wallet's network passphrase via Freighter API
  * Returns null if wallet is not available or cannot be determined
  */
+interface FreighterNetworkDetails {
+  passphrase?: string;
+}
+
+interface FreighterNetworkApi {
+  getNetworkDetails?: () => Promise<FreighterNetworkDetails | null | undefined>;
+}
+
+interface WindowWithFreighter extends Window {
+  freighterApi?: FreighterNetworkApi;
+}
+
 async function getWalletNetworkPassphrase(): Promise<string | null> {
   try {
-    if (typeof window === "undefined" || !(window as any).freighterApi) {
+    if (typeof window === "undefined") {
+      return null;
+    }
+    const freighterApi = (window as WindowWithFreighter).freighterApi;
+    if (!freighterApi?.getNetworkDetails) {
       return null;
     }
 
-    const { getNetworkDetails } = (window as any).freighterApi;
-    if (!getNetworkDetails) {
-      return null;
-    }
-
-    const networkDetails = await getNetworkDetails();
+    const networkDetails = await freighterApi.getNetworkDetails();
     return networkDetails?.passphrase ?? null;
   } catch {
     return null;
