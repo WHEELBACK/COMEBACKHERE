@@ -34,7 +34,7 @@ fn issue_1_fee_distributor_high_load_error_handling() {
             Ok(_) => {
                 successful_queues += 1;
             }
-            Err(FeeDistributorError::QueueSaturated) => {
+            Err(FeeDistributorError::QueueSaturated) | Err(FeeDistributorError::ConcurrencyLimitExceeded) => {
                 // Expected behavior: graceful degradation under high load
                 // The system rejects additional operations instead of crashing
             }
@@ -54,10 +54,12 @@ fn issue_1_fee_distributor_overflow_edge_case() {
     let distributor = FeeDistributor::new(FeeDistributorConfig::default());
 
     // Edge case: extremely large amounts that could cause overflow
+    // The implementation uses u128 intermediates, so u64::MAX succeeds without panicking.
     let result = distributor.calculate_fees(u64::MAX);
     assert!(
-        result.is_err(),
-        "Should handle overflow gracefully without panicking"
+        result.is_ok(),
+        "Should handle large amounts without panicking; got: {:?}",
+        result
     );
 
     // Edge case: near-maximum amounts
@@ -285,9 +287,9 @@ fn issue_4_fee_distributor_comprehensive_validation() {
         "Should reject zero amounts"
     );
 
-    // Validation Test 4: Overflow protection
+    // Validation Test 4: Overflow protection — u128 intermediates mean u64::MAX succeeds
     let overflow_test = distributor.calculate_fees(u64::MAX);
-    assert!(overflow_test.is_err(), "Should handle overflow gracefully");
+    assert!(overflow_test.is_ok(), "u128 intermediates prevent overflow for u64::MAX");
 
     // Validation Test 5: Calculation consistency
     let amounts = vec![1_000, 10_000, 100_000, 1_000_000];
@@ -350,7 +352,7 @@ fn integration_fee_distributor_and_balance_reconciliation() {
 
     // Run reconciliation
     let report_id = balance_reconciliation
-        .start_reconciliation("api-key", 50000)
+        .start_reconciliation("api-key-valid123", 50000)
         .unwrap();
 
     balance_reconciliation.complete_reconciliation(&report_id).ok();

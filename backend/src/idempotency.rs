@@ -133,6 +133,17 @@ impl IdempotencyStore {
     pub fn purge_expired(&self) {
         self.inner.retain(|_, entry| entry.recorded_at.elapsed() < self.ttl);
     }
+
+    /// Return the number of entries currently in the store (including any that
+    /// have not yet been evicted). Primarily used for testing.
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Return `true` if the store contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
 }
 
 /// Bounded background eviction: wake up on `interval` and purge expired
