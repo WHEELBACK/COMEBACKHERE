@@ -130,7 +130,7 @@ describe('createInvoiceSchema', () => {
     expect(createInvoiceSchema.safeParse(payload).success).toBe(false);
   });
 
-  it.each([['us'], ['usdd'], ['12'], [123]])('rejects an invalid currency %#', (currency) => {
+  it.each([['us'], ['usdd'], ['12'], ['1$A'], ['U D'], [123]])('rejects an invalid currency %#', (currency) => {
     expect(createInvoiceSchema.safeParse(validCreatePayload({ currency })).success).toBe(false);
   });
 
@@ -219,6 +219,7 @@ describe('updateInvoiceSchema', () => {
   it('rejects invalid partial fields', () => {
     expect(updateInvoiceSchema.safeParse({ customerId: 'bad' }).success).toBe(false);
     expect(updateInvoiceSchema.safeParse({ currency: 'eu' }).success).toBe(false);
+    expect(updateInvoiceSchema.safeParse({ currency: '1$A' }).success).toBe(false);
     expect(updateInvoiceSchema.safeParse({ dueDate: 'whenever' }).success).toBe(false);
     expect(updateInvoiceSchema.safeParse({ lineItems: [] }).success).toBe(false);
     expect(updateInvoiceSchema.safeParse({ notes: 'n'.repeat(2001) }).success).toBe(false);
