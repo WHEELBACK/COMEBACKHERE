@@ -10,8 +10,10 @@ use axum::http::StatusCode;
 use axum_test::TestServer;
 use comebackhere_backend::{build_router, AppState};
 use serde_json::json;
-const MERCHANT: &str = "GMERCHANT22222222222222222222222222222222222222222222222";
-const PAYER: &str = "GPAYER22222222222222222222222222222222222222222222222222";
+use std::sync::Arc;
+
+const MERCHANT: &str = "GMERCHANTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const PAYER: &str = "GPAYERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const CONTRACT_ID: &str = "CONTRACT_ID";
 
 /// Test that concurrent idempotency checks under high load don't cause panics.
@@ -29,23 +31,24 @@ async fn test_high_load_idempotency_no_panic() {
     // still share one idempotency store through the state and must never
     // panic.
     let server = TestServer::new(build_router(state)).unwrap();
+
+    // Simulate repeated requests with the same idempotency key (sequential,
+    // since TestServer is not Clone — the idempotency behaviour is the same).
     for i in 0..20 {
         let payload = json!({
             "payer": PAYER,
             "signed_xdr": format!("AAAA=={}", i)
         });
-        let resp = server
+        let response = server
             .post("/invoices/1/pay")
-            .add_header(
-                "Idempotency-Key".parse().unwrap(),
-                "concurrent-key".parse().unwrap(),
-            )
+            .add_header("Idempotency-Key".parse().unwrap(), "concurrent-key".parse().unwrap())
             .json(&payload)
             .await;
+        // At least the first one should be attempted; others cached or rejected
         assert!(
-            resp.status_code().as_u16() >= 400 || resp.status_code() == StatusCode::OK,
-            "retry {i} with the shared idempotency key must return a definite status, got {}",
-            resp.status_code()
+            response.status_code().as_u16() >= 400 || response.status_code() == StatusCode::OK,
+            "unexpected status {}",
+            response.status_code()
         );
     }
 }
@@ -282,11 +285,7 @@ async fn test_idempotency_store_cleanup() {
     tokio::time::sleep(ttl + Duration::from_millis(100)).await;
 
     // Entries should be automatically cleaned up
-    assert_eq!(
-        store.len(),
-        0,
-        "expired entries should be cleaned up automatically"
-    );
+    assert_eq!(store.len(), 0, "expired entries should be cleaned up automatically");
 }
 
 /// Test that get_invoice includes proper merchant field validation.
@@ -757,18 +756,16 @@ mod auth_service {
         // axum-test futures are not `Send`, so the load is issued sequentially;
         // each request still exercises the auth boundary and must never panic.
         let server = auth_server();
+
+        // Sequential requests (TestServer is not Clone); tests idempotency/no-panic behaviour.
         for i in 0..25 {
             let payload = json!({
                 "account": PAYER,
                 "signature": format!("AAAA=={}", i),
                 "nonce": format!("nonce-{}", i)
             });
-            let resp = server.post("/auth/verify").json(&payload).await;
-            assert!(
-                resp.status_code().as_u16() >= 200,
-                "auth request {i} must return a definite status, got {}",
-                resp.status_code()
-            );
+            let response = server.post("/auth/verify").json(&payload).await;
+            assert!(response.status_code().as_u16() >= 200);
         }
     }
 }

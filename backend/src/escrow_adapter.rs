@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
+/// Deterministic mock Stellar account used by the simulated database layer and
+/// by the unit tests that exercise account validation.
+const VALID_ACCOUNT: &str = "GPAYERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
 /// Errors that can occur during escrow operations
 #[derive(Debug, Error)]
 pub enum EscrowError {
@@ -479,7 +483,7 @@ impl EscrowAdapter {
         let now = self.current_timestamp();
         let account = EscrowAccount {
             id: escrow_id.to_string(),
-            account: DEFAULT_ESCROW_ACCOUNT.to_string(),
+            account: VALID_ACCOUNT.to_string(),
             balance: 1_000_000,
             state: EscrowState::Active,
             created_at: now,
@@ -523,8 +527,9 @@ impl Default for EscrowAdapter {
     }
 }
 
-/// RAII guard releasing the concurrency slot of an escrow operation.
-pub struct OperationGuard {
+/// RAII guard to automatically decrement concurrent operation counter
+#[derive(Debug)]
+struct OperationGuard {
     counter: Arc<AtomicU64>,
 }
 
@@ -583,7 +588,7 @@ mod tests {
     #[test]
     fn test_validate_account_valid() {
         let adapter = EscrowAdapter::new();
-        let account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let account = VALID_ACCOUNT;
         let result = adapter.validate_account(account);
         assert!(result.is_ok());
     }
@@ -609,7 +614,7 @@ mod tests {
         let result = adapter
             .deposit(
                 "test-escrow-1",
-                "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                VALID_ACCOUNT,
                 1_000_000,
             )
             .await;
@@ -626,7 +631,7 @@ mod tests {
         let result = adapter
             .deposit(
                 "test-escrow-1",
-                "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                VALID_ACCOUNT,
                 0,
             )
             .await;
@@ -640,16 +645,15 @@ mod tests {
         let result = adapter
             .deposit(
                 "",
-                "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                VALID_ACCOUNT,
                 1_000_000,
             )
             .await;
 
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("escrow_id cannot be empty"));
+        assert!(matches!(
+            result.unwrap_err(),
+            EscrowError::NullInput(_)
+        ));
     }
 
     #[tokio::test]

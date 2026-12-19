@@ -69,6 +69,7 @@ fn payload_too_large() -> Response {
 ///     ValidatedBody(body): ValidatedBody<PayRequest>,
 /// ) -> impl IntoResponse { /* … */ }
 /// ```
+#[derive(Debug)]
 pub struct ValidatedBody<T>(pub T);
 
 // `Debug` is required so tests can call `unwrap`/`unwrap_err` on extraction
@@ -154,9 +155,9 @@ where
         match Json::<T>::from_request(req, state).await {
             Ok(Json(value)) => Ok(ValidatedBody(value)),
             Err(rejection) => {
-                // Preserve the payload-too-large signal from the underlying
-                // extractor; every other rejection becomes the uniform 422
-                // envelope (message included for debugging).
+                let message = rejection.body_text();
+                // Classify by the extractor's status rather than by message
+                // text: JSON syntax errors also mention the request "body".
                 if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     return Err(payload_too_large());
                 }

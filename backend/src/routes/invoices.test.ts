@@ -144,6 +144,7 @@ describe('invoices router', () => {
       ['empty customerId', { customerId: '' }],
       ['short currency', { currency: 'us' }],
       ['long currency', { currency: 'usdd' }],
+      ['non-letter currency', { currency: '1$A' }],
       ['invalid dueDate', { dueDate: 'not-a-date' }],
       ['empty lineItems', { lineItems: [] }],
       ['blank line item description', { lineItems: [{ description: '', quantity: 1, unitPrice: 1 }] }],
@@ -254,6 +255,7 @@ describe('invoices router', () => {
     it.each([
       ['empty customerId', { customerId: '' }],
       ['short currency', { currency: 'eu' }],
+      ['non-letter currency', { currency: '1$A' }],
       ['invalid dueDate', { dueDate: 'tomorrow' }],
       ['empty lineItems', { lineItems: [] }],
       ['negative unitPrice', { lineItems: [{ description: 'x', quantity: 1, unitPrice: -5 }] }],

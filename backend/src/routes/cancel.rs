@@ -281,11 +281,12 @@ mod tests {
     }
 
     fn make_app() -> Router {
-        let state = AppState::with_client(Arc::new(SorobanClient::new(
+        let mut state = AppState::new(
             "http://127.0.0.1:19999/soroban/rpc".to_string(),
             "CONTRACT_ID".to_string(),
             "https://horizon.stellar.org".to_string(),
-        )));
+        );
+        state.webhooks = Arc::new(crate::webhooks::WebhookDispatcher::disabled());
         Router::new()
             .route("/invoices/:id", get(get_invoice))
             .route("/invoices/:id/pay", post(pay_invoice))
@@ -293,8 +294,9 @@ mod tests {
             .with_state(state)
     }
 
-    const MERCHANT: &str = "GMERCHANT22222222222222222222222222222222222222222222222";
-    const PAYER: &str = "GPAYER22222222222222222222222222222222222222222222222222";
+    const MERCHANT: &str = "GMERCHANTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const PAYER: &str =
+        "GPAYER0000000000000000000000000000000000000000000000000000";
 
     /// Mock Soroban RPC returning a single Pending invoice owned by `MERCHANT`
     /// and a success response for `sendTransaction`, bound to `addr`.
@@ -358,11 +360,13 @@ mod tests {
     }
 
     fn make_state(rpc_addr: &str) -> AppState {
-        AppState::with_client(Arc::new(SorobanClient::new(
+        let mut state = AppState::new(
             rpc_addr.to_string(),
             "CONTRACT_ID".to_string(),
             rpc_addr.to_string(),
-        )))
+        );
+        state.webhooks = Arc::new(crate::webhooks::WebhookDispatcher::disabled());
+        state
     }
 
     fn cancel_app(state: AppState) -> Router {
@@ -563,7 +567,7 @@ mod tests {
         let resp = server
             .post("/invoices/1/cancel")
             .json(&serde_json::json!({
-                "merchant": "GOTHER22222222222222222222222222222222222222222222222222",
+                "merchant": "GOTHERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 "signed_xdr": "AAAA"
             }))
             .await;
@@ -613,19 +617,14 @@ mod tests {
         let captured: Arc<Mutex<Vec<WebhookEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = captured.clone();
 
-        let state = AppState::with_client(Arc::new(SorobanClient::new(
-            format!("http://{rpc_addr}/soroban/rpc"),
+        let mut state = AppState::new(
+            format!("http://{}/soroban/rpc", rpc_addr),
             "CONTRACT_ID".to_string(),
-            format!("http://{rpc_addr}"),
-        )))
-        .with_webhooks(Arc::new(WebhookDispatcher::with_sink(Arc::new(
-            move |event: WebhookEvent| {
-                // The sink must never panic when the capture lock is unavailable.
-                if let Ok(mut events) = sink.lock() {
-                    events.push(event);
-                }
-            },
-        ))));
+            format!("http://{}", rpc_addr),
+        );
+        state.webhooks = Arc::new(WebhookDispatcher::with_sink(Arc::new(move |event| {
+            sink.lock().unwrap().push(event);
+        })));
 
         let server = TestServer::new(cancel_app(state)).map_err(|e| e.to_string())?;
 

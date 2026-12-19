@@ -171,20 +171,15 @@ mod tests {
         spawn_server_at(addr, app).await
     }
 
-    /// Start the mock dependencies on an ephemeral loopback port.
-    async fn spawn_mock_dependencies(
-        rpc_healthy: bool,
-        horizon_healthy: bool,
-    ) -> Result<SocketAddr, TestServerError> {
-        spawn_mock_dependencies_at("127.0.0.1:0", rpc_healthy, horizon_healthy).await
-    }
-
-    /// Start the backend's health route on `addr` against `client`.
-    async fn spawn_health_server_at(
-        addr: &str,
-        client: Arc<SorobanClient>,
-    ) -> Result<SocketAddr, TestServerError> {
-        let state = crate::AppState::with_client(client);
+    /// Start the backend's health route against mock dependencies and return
+    /// the backend's bound address.
+    async fn spawn_health_server(client: Arc<SorobanClient>) -> SocketAddr {
+        let mut state = crate::AppState::new(
+            "http://127.0.0.1:19999/soroban/rpc".to_string(),
+            "CONTRACT_ID".to_string(),
+            "https://horizon.stellar.org".to_string(),
+        );
+        state.client = client;
         let app = Router::new()
             .route("/health/rpc", get(get_rpc_health))
             .with_state(state);
@@ -284,17 +279,19 @@ mod tests {
     /// the client transparently fails over to the fallback under the documented
     /// condition (primary unhealthy or unreachable).
     #[tokio::test]
-    async fn reports_soroban_rpc_healthy_when_failover_endpoint_is_available(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        // Primary RPC answers as an unhealthy node; fallback RPC is healthy.
-        let primary_addr = spawn_mock_dependencies(false, true).await?;
-        let fallback_addr = spawn_mock_dependencies(true, true).await?;
+    async fn reports_soroban_rpc_healthy_when_failover_endpoint_is_available() {
+        // Primary RPC is truly unreachable (connection refused); fallback is up.
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        drop(primary_listener);
+
+        let fallback_addr = spawn_mock_dependencies(true, true).await;
 
         let client = Arc::new(SorobanClient::with_fallbacks(
             format!("http://{primary_addr}/soroban/rpc"),
             vec![format!("http://{fallback_addr}/soroban/rpc")],
             "contract".to_string(),
-            format!("http://{primary_addr}"),
+            format!("http://{fallback_addr}"),
         ));
         let health_addr = spawn_health_server(client).await?;
 

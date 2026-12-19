@@ -181,7 +181,7 @@ impl WebhookDispatcher {
                 sink: None,
                 enabled: true,
                 queue: Mutex::new(VecDeque::new()),
-                dead_letter: Mutex::new(VecDeque::new()),
+                dead_letter: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -197,7 +197,7 @@ impl WebhookDispatcher {
                 sink: None,
                 enabled: false,
                 queue: Mutex::new(VecDeque::new()),
-                dead_letter: Mutex::new(VecDeque::new()),
+                dead_letter: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -210,7 +210,7 @@ impl WebhookDispatcher {
                 sink: Some(sink),
                 enabled: true,
                 queue: Mutex::new(VecDeque::new()),
-                dead_letter: Mutex::new(VecDeque::new()),
+                dead_letter: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -326,7 +326,7 @@ impl WebhookDispatcher {
                     let attempts = pending.attempts + 1;
                     if attempts >= self.inner.config.max_attempts {
                         if let Ok(mut dead_letter) = self.inner.dead_letter.lock() {
-                            dead_letter.push_back(pending);
+                            dead_letter.push(pending);
                         }
                     } else {
                         let delay = self.inner.config.base_delay.saturating_mul(attempts);

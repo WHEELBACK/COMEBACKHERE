@@ -291,11 +291,11 @@ mod tests {
     use std::sync::Arc;
 
     fn make_app() -> Router {
-        let state = AppState::with_client(Arc::new(SorobanClient::new(
+        let state = AppState::new(
             "http://127.0.0.1:19999/soroban/rpc".to_string(),
             "CONTRACT_ID".to_string(),
             "https://horizon.stellar.org".to_string(),
-        )));
+        );
         Router::new()
             .route("/invoices/:id", get(get_invoice))
             .route("/invoices/:id/pay", post(pay_invoice))
