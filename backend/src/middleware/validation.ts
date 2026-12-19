@@ -24,7 +24,11 @@ export const createInvoiceSchema = z.object({
   merchantId: z.string().uuid('merchantId must be a valid UUID'),
   customerId: z.string().uuid('customerId must be a valid UUID').optional(),
   invoiceNumber: z.string().min(1, 'invoiceNumber is required').max(64),
-  currency: z.string().length(3, 'currency must be a 3-letter ISO code').toUpperCase(),
+  currency: z
+    .string()
+    .length(3, 'currency must be a 3-letter ISO code')
+    .regex(/^[A-Za-z]{3}$/, 'currency must contain only letters')
+    .toUpperCase(),
   dueDate: z.string().datetime({ offset: true }).or(z.string().date()),
   lineItems: z.array(invoiceLineItemSchema).min(1, 'At least one line item is required'),
   notes: z.string().max(2000).optional(),
@@ -33,7 +37,12 @@ export const createInvoiceSchema = z.object({
 
 export const updateInvoiceSchema = z.object({
   customerId: z.string().uuid('customerId must be a valid UUID').optional(),
-  currency: z.string().length(3, 'currency must be a 3-letter ISO code').toUpperCase().optional(),
+  currency: z
+    .string()
+    .length(3, 'currency must be a 3-letter ISO code')
+    .regex(/^[A-Za-z]{3}$/, 'currency must contain only letters')
+    .toUpperCase()
+    .optional(),
   dueDate: z.string().datetime({ offset: true }).or(z.string().date()).optional(),
   lineItems: z.array(invoiceLineItemSchema).min(1, 'At least one line item is required').optional(),
   notes: z.string().max(2000).nullable().optional(),
