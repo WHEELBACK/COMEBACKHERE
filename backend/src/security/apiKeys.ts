@@ -4,6 +4,10 @@ import argon2 from 'argon2';
 export const API_KEY_PREFIX = 'mch_';
 export const API_KEY_BYTES = 32;
 export const API_KEY_HASH_ALGORITHM = 'argon2id' as const;
+/** Longest key we will ever hash: the mch_ prefix + 32 hex bytes, with headroom. */
+export const MAX_API_KEY_LENGTH = 256;
+/** Argon2id encoded hashes are ~100 characters; bound what we hand to the verifier. */
+export const MAX_API_KEY_HASH_LENGTH = 1024;
 
 export interface GeneratedApiKey {
   /** Full plaintext key, shown to the merchant exactly once. */
@@ -44,6 +48,15 @@ export async function hashApiKey(key: string): Promise<string> {
  * Argon2's verify is constant-time with respect to the hash comparison.
  */
 export async function verifyApiKey(key: string, hash: string): Promise<boolean> {
+  // Reject non-strings and absurdly long inputs before paying for Argon2:
+  // generated keys are ~70 characters, so anything beyond the bound is not
+  // one of ours and must not turn into a memory/CPU amplification vector.
+  if (typeof key !== 'string' || key.length === 0 || key.length > MAX_API_KEY_LENGTH) {
+    return false;
+  }
+  if (typeof hash !== 'string' || hash.length === 0 || hash.length > MAX_API_KEY_HASH_LENGTH) {
+    return false;
+  }
   try {
     return await argon2.verify(hash, key);
   } catch {

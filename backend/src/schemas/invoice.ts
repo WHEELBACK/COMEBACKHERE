@@ -10,7 +10,11 @@ const invoiceLineItemSchema = z.object({
 const invoiceBaseSchema = z.object({
   merchantId: z.string().min(1, 'merchantId is required'),
   customerId: z.string().min(1, 'customerId is required').optional(),
-  currency: z.string().length(3, 'currency must be a 3-letter ISO code').toUpperCase(),
+  currency: z
+    .string()
+    .length(3, 'currency must be a 3-letter ISO code')
+    .regex(/^[A-Za-z]{3}$/, 'currency must contain only letters')
+    .toUpperCase(),
   dueDate: z.string().datetime({ offset: true }).or(z.string().date()),
   lineItems: z.array(invoiceLineItemSchema).min(1, 'At least one line item is required'),
   notes: z.string().max(2000, 'notes must be 2000 characters or fewer').optional(),
