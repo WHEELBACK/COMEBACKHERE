@@ -1,19 +1,23 @@
 import { defineConfig } from 'vitest/config';
 import { fileURLToPath, URL } from 'node:url';
 
+const stub = (path: string) => fileURLToPath(new URL(path, import.meta.url));
+
 export default defineConfig({
   resolve: {
     alias: {
       // Redis is not available in the legacy TypeScript workspace; tests inject
       // an in-memory client through this stub.
-      '../db/redis': fileURLToPath(new URL('./test/stubs/redis.ts', import.meta.url)),
-      '@nestjs/common': fileURLToPath(new URL('./test/stubs/nestjs-common.ts', import.meta.url)),
-      '@nestjs/typeorm': fileURLToPath(new URL('./test/stubs/nestjs-typeorm.ts', import.meta.url)),
-      'typeorm': fileURLToPath(new URL('./test/stubs/typeorm.ts', import.meta.url)),
-      './entities/notification.entity': fileURLToPath(new URL('./test/stubs/notification.entity.ts', import.meta.url)),
-      './entities/dead-letter-notification.entity': fileURLToPath(new URL('./test/stubs/dead-letter-notification.entity.ts', import.meta.url)),
-      './webhook.service': fileURLToPath(new URL('./test/stubs/webhook.service.ts', import.meta.url)),
-      'argon2': fileURLToPath(new URL('./test/stubs/argon2.ts', import.meta.url)),
+      '../db/redis': stub('./test/stubs/redis.ts'),
+      '@nestjs/common': stub('./test/stubs/nestjs-common.ts'),
+      '@nestjs/typeorm': stub('./test/stubs/nestjs-typeorm.ts'),
+      'typeorm': stub('./test/stubs/typeorm.ts'),
+      // The service imports these through '../entities/...' and
+      // './webhook.service'; the exact specifiers are what the alias matches.
+      '../entities/notification.entity': stub('./test/stubs/notification.entity.ts'),
+      '../entities/dead-letter-notification.entity': stub('./test/stubs/dead-letter-notification.entity.ts'),
+      './webhook.service': stub('./test/stubs/webhook.service.ts'),
+      'argon2': stub('./test/stubs/argon2.ts'),
     },
   },
   test: {
