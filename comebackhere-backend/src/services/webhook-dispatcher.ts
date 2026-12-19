@@ -305,7 +305,13 @@ export async function deliverToSubscriber(
 
     if (attempt < MAX_RETRIES) {
       // #1059 – linear back-off reuses the same delay value; no extra allocation.
-      await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs * attempt))
+      await new Promise<void>((resolve) => {
+        const backoffTimer = setTimeout(() => {
+          clearTimeout(backoffTimer)
+          resolve()
+        }, retryDelayMs * attempt)
+        backoffTimer.unref?.()
+      })
     }
   }
 

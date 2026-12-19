@@ -25,6 +25,10 @@ export class MerchantTransactionRepository {
   ): Promise<MerchantTransaction[]> {
     const { merchantId, from, to, limit = 100, offset = 0 } = query;
 
+    // An inverted range can never match; skip the round trip instead of
+    // asking the database for an empty result on every poll.
+    if (from && to && from.getTime() > to.getTime()) return [];
+
     const conditions: string[] = ['merchant_id = $1'];
     const params: unknown[] = [merchantId];
 

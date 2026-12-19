@@ -17,9 +17,11 @@ interface FreighterApi {
   signTransaction: (xdr: string, opts: { networkPassphrase: string }) => Promise<string>
 }
 
+type SorobanAccount = ConstructorParameters<typeof TransactionBuilder>[0]
+
 interface SorobanRpcApi {
   Server: new (url: string) => {
-    getAccount: (address: string) => Promise<unknown>
+    getAccount: (address: string) => Promise<SorobanAccount>
     simulateTransaction: (tx: unknown) => Promise<unknown>
     sendTransaction: (tx: unknown) => Promise<{ hash: string }>
   }
@@ -56,8 +58,7 @@ export async function getAllowedTokens(): Promise<string[]> {
   const contract = new Contract(TREASURY_CONTRACT_ID)
 
   const result = await server.simulateTransaction(
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    new TransactionBuilder(await server.getAccount(TREASURY_CONTRACT_ID) as any, {
+    new TransactionBuilder(await server.getAccount(TREASURY_CONTRACT_ID), {
       fee: BASE_FEE,
       networkPassphrase: getNetworkPassphrase(),
     })
