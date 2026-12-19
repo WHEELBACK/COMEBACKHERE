@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from "react"
+import { useState, useCallback, useRef, useEffect } from "react"
 
 interface CopyableTextProps {
   text: string
@@ -9,6 +9,16 @@ interface CopyableTextProps {
 export function CopyableText({ text, label, className }: CopyableTextProps) {
   const [copied, setCopied] = useState(false)
   const textRef = useRef<HTMLSpanElement>(null)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
+  }, [])
 
   const handleCopy = useCallback(async () => {
     try {
@@ -24,7 +34,13 @@ export function CopyableText({ text, label, className }: CopyableTextProps) {
       }
     }
     setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current)
+    }
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null
+      setCopied(false)
+    }, 2000)
   }, [text])
 
   return (

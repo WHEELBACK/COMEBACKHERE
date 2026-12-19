@@ -1,4 +1,4 @@
-import { useMemo, useState, useEffect } from "react"
+import { useMemo, useState, useEffect, useRef } from "react"
 import {
   allowAddress,
   allowAddressUntil,
@@ -46,6 +46,16 @@ export function ComplianceManager() {
   const [actionSubmitting, setActionSubmitting] = useState(false)
   const [recentAddresses, setRecentAddresses] = useState<string[]>([])
   const [showSuggestions, setShowSuggestions] = useState(false)
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (blurTimerRef.current !== null) {
+        clearTimeout(blurTimerRef.current)
+        blurTimerRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     const loadRecentAddresses = async () => {
@@ -181,8 +191,22 @@ export function ComplianceManager() {
                 setAddress(e.target.value)
                 setShowSuggestions(true)
               }}
-              onFocus={() => setShowSuggestions(true)}
-              onBlur={() => setTimeout(() => setShowSuggestions(false), 200)}
+              onFocus={() => {
+                if (blurTimerRef.current !== null) {
+                  clearTimeout(blurTimerRef.current)
+                  blurTimerRef.current = null
+                }
+                setShowSuggestions(true)
+              }}
+              onBlur={() => {
+                if (blurTimerRef.current !== null) {
+                  clearTimeout(blurTimerRef.current)
+                }
+                blurTimerRef.current = setTimeout(() => {
+                  blurTimerRef.current = null
+                  setShowSuggestions(false)
+                }, 200)
+              }}
               autoComplete="off"
             />
             {showSuggestions && filteredSuggestions.length > 0 && (
