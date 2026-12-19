@@ -15,7 +15,10 @@ const lineItemSchema = z.object({
 const createInvoiceSchema = z.object({
   merchantId: z.string().min(1, 'merchantId is required'),
   customerId: z.string().min(1, 'customerId is required'),
-  currency: z.string().length(3, 'currency must be a 3-letter ISO code'),
+  currency: z
+    .string()
+    .length(3, 'currency must be a 3-letter ISO code')
+    .regex(/^[A-Za-z]{3}$/, 'currency must contain only letters'),
   dueDate: z.string().datetime({ offset: true }).or(z.string().date()),
   lineItems: z.array(lineItemSchema).min(1, 'at least one line item is required'),
   notes: z.string().max(2000).optional(),
@@ -24,7 +27,11 @@ const createInvoiceSchema = z.object({
 
 const updateInvoiceSchema = z.object({
   customerId: z.string().min(1).optional(),
-  currency: z.string().length(3, 'currency must be a 3-letter ISO code').optional(),
+  currency: z
+    .string()
+    .length(3, 'currency must be a 3-letter ISO code')
+    .regex(/^[A-Za-z]{3}$/, 'currency must contain only letters')
+    .optional(),
   dueDate: z.string().datetime({ offset: true }).or(z.string().date()).optional(),
   lineItems: z.array(lineItemSchema).min(1, 'at least one line item is required').optional(),
   notes: z.string().max(2000).optional(),
