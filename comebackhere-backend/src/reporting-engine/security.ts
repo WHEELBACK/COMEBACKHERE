@@ -28,8 +28,17 @@ export const MAX_REPORT_FILTER_DEPTH = 5
  * Expects `req.user` to carry `{ id: string; merchantId?: string }` and
  * `req.params.merchantId` to hold the target merchant.
  */
+interface ReportRequestUser {
+  id?: string
+  merchantId?: string
+}
+
+interface AuthenticatedReportRequest extends Request {
+  user?: ReportRequestUser
+}
+
 export function requireReportAccess(req: Request, res: Response, next: NextFunction): void {
-  const user = (req as any).user as { id?: string; merchantId?: string } | undefined
+  const { user } = req as AuthenticatedReportRequest
 
   if (!user || !user.id) {
     next(Object.assign(new Error("Authentication required"), { status: 401 }))
@@ -41,7 +50,7 @@ export function requireReportAccess(req: Request, res: Response, next: NextFunct
     return
   }
 
-  const targetMerchantId = (req.params as any).merchantId
+  const targetMerchantId = req.params.merchantId
   if (targetMerchantId !== undefined && targetMerchantId !== user.merchantId) {
     next(Object.assign(new Error("Access denied: cross-merchant access is not permitted"), { status: 403 }))
     return

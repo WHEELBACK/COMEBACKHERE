@@ -49,6 +49,7 @@ describe('createInvoiceSchema', () => {
   it.each([
     ['merchantId', { merchantId: '' }, 'merchantId is required'],
     ['currency length', { currency: 'US' }, 'currency must be a 3-letter ISO code'],
+    ['currency non-letters', { currency: '1$A' }, 'currency must contain only letters'],
     ['lineItems empty', { lineItems: [] }, 'At least one line item is required'],
     ['dueDate invalid', { dueDate: 'not-a-date' }, undefined],
     ['notes too long', { notes: 'x'.repeat(2001) }, 'notes must be 2000 characters or fewer'],
@@ -125,6 +126,7 @@ describe('updateInvoiceSchema', () => {
 
   it('still validates provided fields', () => {
     expect(updateInvoiceSchema.safeParse({ currency: 'US' }).success).toBe(false);
+    expect(updateInvoiceSchema.safeParse({ currency: '1$A' }).success).toBe(false);
     expect(updateInvoiceSchema.safeParse({ lineItems: [] }).success).toBe(false);
   });
 });

@@ -100,6 +100,28 @@ describe('MerchantTransactionRepository.findByMerchantAndRange', () => {
     expect(params).toEqual([MERCHANT_ID, from, to, 50, 100]);
   });
 
+  it('short-circuits an inverted date range without querying the pool', async () => {
+    const { repository, query } = createRepository();
+
+    const rows = await repository.findByMerchantAndRange({
+      merchantId: MERCHANT_ID,
+      from: new Date('2026-02-01T00:00:00.000Z'),
+      to: new Date('2026-01-01T00:00:00.000Z'),
+    });
+
+    expect(rows).toEqual([]);
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('still queries when the range bounds are equal', async () => {
+    const { repository, query } = createRepository();
+    const at = new Date('2026-01-01T00:00:00.000Z');
+
+    await repository.findByMerchantAndRange({ merchantId: MERCHANT_ID, from: at, to: at });
+
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
   it('returns an empty array when the query yields no rows', async () => {
     const { repository, query } = createRepository([]);
 

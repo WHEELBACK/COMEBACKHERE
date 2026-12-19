@@ -12,7 +12,7 @@
  * - **Error semantics:** Surfaces `ApiError` messages from backend calls and
  *   resets list state when `merchantAddress` disconnects.
  */
-import { useState, useEffect, useCallback } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import {
   listMerchantApiKeys,
   createMerchantApiKey,
@@ -189,12 +189,29 @@ export function ApiKeyManagement({ merchantAddress }: ApiKeyManagementProps) {
     }
   }
 
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = null
+      }
+    }
+  }, [])
+
   const handleCopySecret = async () => {
     if (!newKeySecret) return
     try {
       await navigator.clipboard.writeText(newKeySecret.apiKey)
       setCopiedSecret(true)
-      setTimeout(() => setCopiedSecret(false), 2500)
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current)
+      }
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null
+        setCopiedSecret(false)
+      }, 2500)
     } catch {
       // Fallback
       setCopiedSecret(false)
@@ -202,6 +219,10 @@ export function ApiKeyManagement({ merchantAddress }: ApiKeyManagementProps) {
   }
 
   const handleDismissSecret = () => {
+    if (copiedTimerRef.current !== null) {
+      clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = null
+    }
     // Clear secret key from memory
     setNewKeySecret(null)
     setCopiedSecret(false)
