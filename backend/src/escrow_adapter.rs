@@ -6,8 +6,9 @@
 //! - Detailed logging for observability
 //! - Timeout protection and concurrent safety
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -111,7 +112,17 @@ pub struct EscrowAdapter {
     config: EscrowConfig,
     /// Current number of in-flight operations
     concurrent_ops: Arc<AtomicU64>,
+    /// Escrow records owned by this adapter.
+    ///
+    /// State transitions and balance changes are persisted here so the
+    /// lifecycle (Active → Locked/Released/Cancelled) is enforced across
+    /// successive operations instead of every lookup returning a fresh
+    /// Active account.
+    escrows: Arc<Mutex<HashMap<String, EscrowAccount>>>,
 }
+
+/// Account assigned to escrow records created implicitly by a lookup.
+const DEFAULT_ESCROW_ACCOUNT: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 impl EscrowAdapter {
     /// Create a new escrow adapter with default configuration
@@ -124,7 +135,18 @@ impl EscrowAdapter {
         Self {
             config,
             concurrent_ops: Arc::new(AtomicU64::new(0)),
+            escrows: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Maximum single-operation amount accepted by this adapter.
+    pub fn max_amount(&self) -> u64 {
+        self.config.max_amount
+    }
+
+    /// Number of escrow operations currently in flight.
+    pub fn active_operations(&self) -> u64 {
+        self.concurrent_ops.load(Ordering::SeqCst)
     }
 
     /// Validate an amount for escrow operations
@@ -149,7 +171,9 @@ impl EscrowAdapter {
     /// Validate a Stellar public key format
     fn validate_account(&self, account: &str) -> EscrowResult<()> {
         if account.is_empty() {
-            return Err(EscrowError::InvalidAccount("Account cannot be empty".to_string()));
+            return Err(EscrowError::InvalidAccount(
+                "Account cannot be empty".to_string(),
+            ));
         }
 
         if !account.starts_with('G') || account.len() != 56 {
@@ -159,7 +183,11 @@ impl EscrowAdapter {
             )));
         }
 
-        if !account.chars().skip(1).all(|c| matches!(c, 'A'..='Z' | '2'..='7')) {
+        if !account
+            .chars()
+            .skip(1)
+            .all(|c| matches!(c, 'A'..='Z' | '2'..='7'))
+        {
             return Err(EscrowError::InvalidAccount(
                 "Account contains invalid base32 characters".to_string(),
             ));
@@ -168,8 +196,13 @@ impl EscrowAdapter {
         Ok(())
     }
 
-    /// Check load and increment concurrent operation counter
-    fn acquire_operation_slot(&self) -> EscrowResult<OperationGuard> {
+    /// Reserve one concurrency slot for an escrow operation.
+    ///
+    /// Returns a guard that releases the slot when dropped. Errors with
+    /// [`EscrowError::LoadLimitExceeded`] once `max_concurrent_ops`
+    /// operations are in flight, so callers degrade gracefully instead of
+    /// queuing unbounded work.
+    pub fn acquire_operation_slot(&self) -> EscrowResult<OperationGuard> {
         let current = self.concurrent_ops.load(Ordering::SeqCst);
 
         if current >= self.config.max_concurrent_ops {
@@ -203,7 +236,9 @@ impl EscrowAdapter {
     ) -> EscrowResult<EscrowAccount> {
         // Null/empty input checks
         if escrow_id.is_empty() {
-            return Err(EscrowError::NullInput("escrow_id cannot be empty".to_string()));
+            return Err(EscrowError::NullInput(
+                "escrow_id cannot be empty".to_string(),
+            ));
         }
 
         self.validate_account(account)?;
@@ -223,14 +258,19 @@ impl EscrowAdapter {
             "Depositing funds to escrow"
         );
 
-        Ok(EscrowAccount {
+        let escrow = EscrowAccount {
             id: escrow_id.to_string(),
             account: account.to_string(),
             balance: amount,
             state: EscrowState::Active,
             created_at: self.current_timestamp(),
             modified_at: self.current_timestamp(),
-        })
+        };
+
+        // Persist the deposit so later lifecycle operations observe it.
+        self.save_escrow(&escrow)?;
+
+        Ok(escrow)
     }
 
     /// Release funds from an escrow account
@@ -247,7 +287,9 @@ impl EscrowAdapter {
     /// - Load limit exceeded
     pub async fn release(&self, escrow_id: &str, amount: u64) -> EscrowResult<EscrowAccount> {
         if escrow_id.is_empty() {
-            return Err(EscrowError::NullInput("escrow_id cannot be empty".to_string()));
+            return Err(EscrowError::NullInput(
+                "escrow_id cannot be empty".to_string(),
+            ));
         }
 
         self.validate_amount(amount)?;
@@ -255,9 +297,7 @@ impl EscrowAdapter {
         let _guard = self.acquire_operation_slot()?;
 
         // Simulate database lookup
-        let mut escrow = self
-            .find_escrow(escrow_id)
-            .await?;
+        let mut escrow = self.find_escrow(escrow_id).await?;
 
         // Check state
         if escrow.state != EscrowState::Active {
@@ -276,10 +316,13 @@ impl EscrowAdapter {
         self.simulate_database_operation(Duration::from_millis(100))
             .await?;
 
-        escrow.balance = escrow.balance.checked_sub(amount)
+        escrow.balance = escrow
+            .balance
+            .checked_sub(amount)
             .ok_or_else(|| EscrowError::Overflow("Underflow in balance calculation".to_string()))?;
         escrow.state = EscrowState::Released;
         escrow.modified_at = self.current_timestamp();
+        self.save_escrow(&escrow)?;
 
         tracing::info!(
             escrow_id = %escrow_id,
@@ -294,7 +337,9 @@ impl EscrowAdapter {
     /// Get the current state of an escrow account
     pub async fn get_state(&self, escrow_id: &str) -> EscrowResult<EscrowAccount> {
         if escrow_id.is_empty() {
-            return Err(EscrowError::NullInput("escrow_id cannot be empty".to_string()));
+            return Err(EscrowError::NullInput(
+                "escrow_id cannot be empty".to_string(),
+            ));
         }
 
         let _guard = self.acquire_operation_slot()?;
@@ -308,17 +353,18 @@ impl EscrowAdapter {
     /// Lock an escrow account to prevent further operations
     pub async fn lock(&self, escrow_id: &str) -> EscrowResult<EscrowAccount> {
         if escrow_id.is_empty() {
-            return Err(EscrowError::NullInput("escrow_id cannot be empty".to_string()));
+            return Err(EscrowError::NullInput(
+                "escrow_id cannot be empty".to_string(),
+            ));
         }
 
         let _guard = self.acquire_operation_slot()?;
 
-        let mut escrow = self
-            .find_escrow(escrow_id)
-            .await?;
+        let mut escrow = self.find_escrow(escrow_id).await?;
 
         escrow.state = EscrowState::Locked;
         escrow.modified_at = self.current_timestamp();
+        self.save_escrow(&escrow)?;
 
         tracing::info!(escrow_id = %escrow_id, "Locked escrow account");
 
@@ -328,14 +374,14 @@ impl EscrowAdapter {
     /// Cancel an escrow account
     pub async fn cancel(&self, escrow_id: &str) -> EscrowResult<EscrowAccount> {
         if escrow_id.is_empty() {
-            return Err(EscrowError::NullInput("escrow_id cannot be empty".to_string()));
+            return Err(EscrowError::NullInput(
+                "escrow_id cannot be empty".to_string(),
+            ));
         }
 
         let _guard = self.acquire_operation_slot()?;
 
-        let mut escrow = self
-            .find_escrow(escrow_id)
-            .await?;
+        let mut escrow = self.find_escrow(escrow_id).await?;
 
         // Cannot cancel if already released
         if escrow.state == EscrowState::Released {
@@ -347,6 +393,7 @@ impl EscrowAdapter {
 
         escrow.state = EscrowState::Cancelled;
         escrow.modified_at = self.current_timestamp();
+        self.save_escrow(&escrow)?;
 
         tracing::info!(escrow_id = %escrow_id, "Cancelled escrow account");
 
@@ -376,7 +423,7 @@ impl EscrowAdapter {
 
         let _guard = self.acquire_operation_slot()?;
 
-        let from_escrow = self.find_escrow(from_id).await?;
+        let mut from_escrow = self.find_escrow(from_id).await?;
 
         if from_escrow.balance < amount {
             return Err(EscrowError::InsufficientBalance);
@@ -391,6 +438,14 @@ impl EscrowAdapter {
 
         to_escrow.balance = new_balance;
         to_escrow.modified_at = self.current_timestamp();
+
+        from_escrow.balance = from_escrow.balance.checked_sub(amount).ok_or_else(|| {
+            EscrowError::Overflow("Underflow in source balance calculation".to_string())
+        })?;
+        from_escrow.modified_at = self.current_timestamp();
+
+        self.save_escrow(&from_escrow)?;
+        self.save_escrow(&to_escrow)?;
 
         tracing::info!(
             from_id = %from_id,
@@ -415,17 +470,46 @@ impl EscrowAdapter {
     }
 
     /// Helper: Find an escrow account (simulated database lookup)
+    ///
+    /// Creates the record with the documented baseline (Active state,
+    /// 1 000 000 stroops) when it does not exist yet, then persists it so the
+    /// lifecycle is stable across successive operations.
     async fn find_escrow(&self, escrow_id: &str) -> EscrowResult<EscrowAccount> {
-        // In a real implementation, this would query the database
-        // For testing, we simulate a found account
-        Ok(EscrowAccount {
+        let mut store = self.lock_escrows()?;
+        if let Some(existing) = store.get(escrow_id) {
+            return Ok(existing.clone());
+        }
+
+        let now = self.current_timestamp();
+        let account = EscrowAccount {
             id: escrow_id.to_string(),
             account: VALID_ACCOUNT.to_string(),
             balance: 1_000_000,
             state: EscrowState::Active,
-            created_at: self.current_timestamp(),
-            modified_at: self.current_timestamp(),
-        })
+            created_at: now,
+            modified_at: now,
+        };
+        store.insert(escrow_id.to_string(), account.clone());
+        Ok(account)
+    }
+
+    /// Acquire the escrow store lock, mapping poisoning to a typed error.
+    fn lock_escrows(
+        &self,
+    ) -> EscrowResult<std::sync::MutexGuard<'_, HashMap<String, EscrowAccount>>> {
+        self.escrows
+            .lock()
+            .map_err(|_| EscrowError::Internal("escrow store lock poisoned".to_string()))
+    }
+
+    /// Persist an updated escrow record.
+    ///
+    /// A poisoned store lock fails closed by surfacing the typed internal
+    /// error instead of silently dropping the update.
+    fn save_escrow(&self, escrow: &EscrowAccount) -> EscrowResult<()> {
+        self.lock_escrows()?
+            .insert(escrow.id.clone(), escrow.clone());
+        Ok(())
     }
 
     /// Helper: Get current timestamp
@@ -449,6 +533,16 @@ struct OperationGuard {
     counter: Arc<AtomicU64>,
 }
 
+// `Debug` is required so tests can assert on `Result<OperationGuard, _>`
+// (e.g. `unwrap_err`) without panicking on a missing trait implementation.
+impl std::fmt::Debug for OperationGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperationGuard")
+            .field("counter", &Arc::as_ptr(&self.counter))
+            .finish()
+    }
+}
+
 impl Drop for OperationGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::SeqCst);
@@ -464,7 +558,10 @@ mod tests {
         let adapter = EscrowAdapter::new();
         let result = adapter.validate_amount(0);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("greater than zero"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("greater than zero"));
     }
 
     #[test]
@@ -499,7 +596,8 @@ mod tests {
     #[test]
     fn test_validate_account_invalid_prefix() {
         let adapter = EscrowAdapter::new();
-        let result = adapter.validate_account("ABRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7");
+        let result =
+            adapter.validate_account("ABRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7");
         assert!(result.is_err());
     }
 
@@ -631,10 +729,7 @@ mod tests {
         let result = adapter.transfer("escrow-1", "escrow-1", 500_000).await;
 
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("same escrow"));
+        assert!(result.unwrap_err().to_string().contains("same escrow"));
     }
 
     #[tokio::test]

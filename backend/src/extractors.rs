@@ -1,12 +1,11 @@
 use axum::{
     async_trait,
-    extract::{ConnectInfo, FromRequest, Request},
+    extract::{FromRequest, Request},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use serde::de::DeserializeOwned;
-use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::types::ErrorResponse;
@@ -72,6 +71,14 @@ fn payload_too_large() -> Response {
 /// ```
 #[derive(Debug)]
 pub struct ValidatedBody<T>(pub T);
+
+// `Debug` is required so tests can call `unwrap`/`unwrap_err` on extraction
+// results without a blanket manual implementation.
+impl<T: std::fmt::Debug> std::fmt::Debug for ValidatedBody<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ValidatedBody").field(&self.0).finish()
+    }
+}
 
 #[async_trait]
 impl<T, S> FromRequest<S> for ValidatedBody<T>
@@ -154,7 +161,10 @@ where
                 if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     return Err(payload_too_large());
                 }
-                Err(unprocessable(format!("Invalid request body: {message}")))
+                Err(unprocessable(format!(
+                    "Invalid request body: {}",
+                    rejection.body_text()
+                )))
             }
         }
     }
@@ -448,17 +458,6 @@ impl RateLimitKey {
     }
 }
 
-/// Explicit configuration of which peers are trusted to set forwarding headers.
-///
-/// `X-Forwarded-For` is only honoured when the *direct* connection peer is one
-/// of the configured trusted proxies. Forwarded headers from any other peer are
-/// ignored and the direct connection IP is used instead, so a client cannot
-/// spoof its source address to influence client-IP or rate-limit decisions.
-#[derive(Debug, Clone, Default)]
-pub struct TrustedProxies {
-    trusted: Vec<IpAddr>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,7 +553,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_oversized_streamed_body() {
         // No Content-Length: the streamed body must still be bounded.
-        let big = format!(r#"{{"name":"{}"}}"#, "a".repeat(MAX_PAYLOAD_SIZE as usize + 1));
+        let big = format!(
+            r#"{{"name":"{}"}}"#,
+            "a".repeat(MAX_PAYLOAD_SIZE as usize + 1)
+        );
         let req = HttpRequest::builder()
             .method("POST")
             .header(header::CONTENT_TYPE, "application/json")
@@ -589,7 +591,10 @@ mod tests {
 
     #[test]
     fn rate_limit_key_treats_blank_identity_as_anonymous() {
-        assert_eq!(RateLimitKey::from_verified(Some("")), RateLimitKey::Anonymous);
+        assert_eq!(
+            RateLimitKey::from_verified(Some("")),
+            RateLimitKey::Anonymous
+        );
         assert_eq!(
             RateLimitKey::from_verified(Some("   ")),
             RateLimitKey::Anonymous

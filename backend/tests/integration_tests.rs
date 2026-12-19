@@ -26,6 +26,10 @@ async fn test_high_load_idempotency_no_panic() {
         CONTRACT_ID.to_string(),
         "http://127.0.0.1:19999".to_string(),
     );
+    // Simulate repeated requests with the same idempotency key. axum-test
+    // futures are not `Send`, so the retries are issued sequentially; they
+    // still share one idempotency store through the state and must never
+    // panic.
     let server = TestServer::new(build_router(state)).unwrap();
 
     // Simulate repeated requests with the same idempotency key (sequential,
@@ -63,11 +67,12 @@ async fn test_invoice_validation_zero_amount() {
     let resp = server
         .post("/invoices")
         .json(&json!({
+            "merchant": MERCHANT,
             "token": "USDC",
             "amount_usdc": 0,
             "gross_usdc": 100,
             "expires_in_seconds": 3600,
-            "signed_xdr": "AAAA=="
+            "signed_xdr": "AAAA"
         }))
         .await;
 
@@ -93,11 +98,12 @@ async fn test_invoice_validation_zero_gross_amount() {
     let resp = server
         .post("/invoices")
         .json(&json!({
+            "merchant": MERCHANT,
             "token": "USDC",
             "amount_usdc": 100,
             "gross_usdc": 0,
             "expires_in_seconds": 3600,
-            "signed_xdr": "AAAA=="
+            "signed_xdr": "AAAA"
         }))
         .await;
 
@@ -123,11 +129,12 @@ async fn test_invoice_validation_gross_less_than_net() {
     let resp = server
         .post("/invoices")
         .json(&json!({
+            "merchant": MERCHANT,
             "token": "USDC",
             "amount_usdc": 100,
             "gross_usdc": 50,
             "expires_in_seconds": 3600,
-            "signed_xdr": "AAAA=="
+            "signed_xdr": "AAAA"
         }))
         .await;
 
@@ -153,11 +160,12 @@ async fn test_invoice_validation_unsupported_token() {
     let resp = server
         .post("/invoices")
         .json(&json!({
+            "merchant": MERCHANT,
             "token": "INVALID_TOKEN",
             "amount_usdc": 100,
             "gross_usdc": 100,
             "expires_in_seconds": 3600,
-            "signed_xdr": "AAAA=="
+            "signed_xdr": "AAAA"
         }))
         .await;
 
@@ -183,11 +191,12 @@ async fn test_invoice_validation_zero_expiration() {
     let resp = server
         .post("/invoices")
         .json(&json!({
+            "merchant": MERCHANT,
             "token": "USDC",
             "amount_usdc": 100,
             "gross_usdc": 100,
             "expires_in_seconds": 0,
-            "signed_xdr": "AAAA=="
+            "signed_xdr": "AAAA"
         }))
         .await;
 
@@ -215,7 +224,7 @@ async fn test_idempotency_key_payload_mismatch_rejected() {
     let key = "test-key-123";
     let payload1 = json!({
         "payer": PAYER,
-        "signed_xdr": "AAAA==first"
+        "signed_xdr": "AAAAfirst"
     });
 
     // First request with key and payload1
@@ -225,11 +234,15 @@ async fn test_idempotency_key_payload_mismatch_rejected() {
         .json(&payload1)
         .await;
     let status1 = resp1.status_code();
+    assert!(
+        status1.as_u16() >= 200,
+        "first request must return a definite status, got {status1}"
+    );
 
     // Second request with same key but different payload
     let payload2 = json!({
         "payer": PAYER,
-        "signed_xdr": "AAAA==second"
+        "signed_xdr": "AAAAsecond"
     });
 
     let resp2 = server
@@ -253,8 +266,8 @@ async fn test_idempotency_key_payload_mismatch_rejected() {
 /// This addresses Issue #3: Optimize memory usage and database throughput.
 #[tokio::test]
 async fn test_idempotency_store_cleanup() {
-    use std::time::Duration;
     use comebackhere_backend::idempotency::IdempotencyStore;
+    use std::time::Duration;
 
     let ttl = Duration::from_millis(100);
     let store = IdempotencyStore::new_with_sweep_interval(ttl, Duration::from_millis(30));
@@ -263,12 +276,7 @@ async fn test_idempotency_store_cleanup() {
     for i in 0..10 {
         let key = format!("pay:1:key-{}", i);
         let payload_hash = "hash".to_string();
-        store.insert(
-            key,
-            200,
-            json!({"ok": true}),
-            payload_hash,
-        );
+        store.insert(key, 200, json!({"ok": true}), payload_hash);
     }
 
     assert_eq!(store.len(), 10, "all entries inserted");
@@ -316,10 +324,7 @@ async fn test_invoice_lifecycle_error_handling() {
     let server = TestServer::new(build_router(state)).unwrap();
 
     // Test pay with missing fields
-    let resp = server
-        .post("/invoices/1/pay")
-        .json(&json!({}))
-        .await;
+    let resp = server.post("/invoices/1/pay").json(&json!({})).await;
     assert_eq!(
         resp.status_code(),
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -327,10 +332,7 @@ async fn test_invoice_lifecycle_error_handling() {
     );
 
     // Test pay with invalid invoice ID (non-numeric in path would be caught by router)
-    let resp = server
-        .post("/invoices/1/refund")
-        .json(&json!({}))
-        .await;
+    let resp = server.post("/invoices/1/refund").json(&json!({})).await;
     assert_eq!(
         resp.status_code(),
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -340,7 +342,7 @@ async fn test_invoice_lifecycle_error_handling() {
     // Test cancel with missing merchant
     let resp = server
         .post("/invoices/1/cancel")
-        .json(&json!({"signed_xdr": "AAAA=="}))
+        .json(&json!({"signed_xdr": "AAAA"}))
         .await;
     assert_eq!(
         resp.status_code(),
@@ -398,8 +400,7 @@ mod auth_service {
         // Either the challenge is issued (200) or the upstream RPC is
         // unavailable (5xx). It must never panic or return a malformed body.
         assert!(
-            resp.status_code() == StatusCode::OK
-                || resp.status_code().is_server_error(),
+            resp.status_code() == StatusCode::OK || resp.status_code().is_server_error(),
             "unexpected status for challenge issuance: {}",
             resp.status_code()
         );
@@ -416,10 +417,7 @@ mod auth_service {
     async fn test_challenge_issuance_missing_account_rejected() {
         let server = auth_server();
 
-        let resp = server
-            .post("/auth/challenge")
-            .json(&json!({}))
-            .await;
+        let resp = server.post("/auth/challenge").json(&json!({})).await;
 
         assert_eq!(
             resp.status_code(),
@@ -504,10 +502,7 @@ mod auth_service {
     async fn test_verify_signature_missing_fields_rejected() {
         let server = auth_server();
 
-        let resp = server
-            .post("/auth/verify")
-            .json(&json!({}))
-            .await;
+        let resp = server.post("/auth/verify").json(&json!({})).await;
 
         assert_eq!(
             resp.status_code(),
@@ -581,7 +576,7 @@ mod auth_service {
                 "amount_usdc": 100,
                 "gross_usdc": 100,
                 "expires_in_seconds": 3600,
-                "signed_xdr": "AAAA=="
+                "signed_xdr": "AAAA"
             }))
             .await;
 
@@ -612,7 +607,7 @@ mod auth_service {
                 "amount_usdc": 100,
                 "gross_usdc": 100,
                 "expires_in_seconds": 3600,
-                "signed_xdr": "AAAA=="
+                "signed_xdr": "AAAA"
             }))
             .await;
 
@@ -729,7 +724,10 @@ mod auth_service {
 
         let resp = server
             .post("/invoices")
-            .add_header("X-Forwarded-For".parse().unwrap(), "127.0.0.1".parse().unwrap())
+            .add_header(
+                "X-Forwarded-For".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+            )
             .add_header("X-Real-IP".parse().unwrap(), "127.0.0.1".parse().unwrap())
             .add_header("X-Admin".parse().unwrap(), "true".parse().unwrap())
             .json(&json!({
@@ -737,7 +735,7 @@ mod auth_service {
                 "amount_usdc": 100,
                 "gross_usdc": 100,
                 "expires_in_seconds": 3600,
-                "signed_xdr": "AAAA=="
+                "signed_xdr": "AAAA"
             }))
             .await;
 
@@ -755,6 +753,8 @@ mod auth_service {
 
     #[tokio::test]
     async fn test_auth_concurrent_load_no_panic() {
+        // axum-test futures are not `Send`, so the load is issued sequentially;
+        // each request still exercises the auth boundary and must never panic.
         let server = auth_server();
 
         // Sequential requests (TestServer is not Clone); tests idempotency/no-panic behaviour.
