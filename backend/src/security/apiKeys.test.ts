@@ -3,6 +3,8 @@ import {
   API_KEY_BYTES,
   API_KEY_HASH_ALGORITHM,
   API_KEY_PREFIX,
+  MAX_API_KEY_HASH_LENGTH,
+  MAX_API_KEY_LENGTH,
   constantTimeEqual,
   generateApiKey,
   generateHashedApiKey,
@@ -70,6 +72,18 @@ describe('verifyApiKey', () => {
 
   it('returns false instead of throwing for a malformed hash', async () => {
     await expect(verifyApiKey(generateApiKey(), 'not-a-valid-hash')).resolves.toBe(false);
+  });
+
+  it('rejects empty, non-string and oversized inputs before hashing', async () => {
+    const key = generateApiKey();
+    const hash = await hashApiKey(key);
+
+    await expect(verifyApiKey('', hash)).resolves.toBe(false);
+    await expect(verifyApiKey('a'.repeat(MAX_API_KEY_LENGTH + 1), hash)).resolves.toBe(false);
+    await expect(verifyApiKey(key, '')).resolves.toBe(false);
+    await expect(verifyApiKey(key, 'x'.repeat(MAX_API_KEY_HASH_LENGTH + 1))).resolves.toBe(false);
+    await expect(verifyApiKey(42 as unknown as string, hash)).resolves.toBe(false);
+    await expect(verifyApiKey(key, null as unknown as string)).resolves.toBe(false);
   });
 });
 
