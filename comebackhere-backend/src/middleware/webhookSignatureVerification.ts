@@ -287,16 +287,30 @@ export interface DeduplicationStore {
 
 export class InMemoryDeduplicationStore implements DeduplicationStore {
   private store = new Map<string, NodeJS.Timeout>()
+  /** Monotonic generation per delivery id, used to expire only the current timer. */
+  private generations = new Map<string, number>()
 
   has(deliveryId: string): boolean {
     return this.store.has(deliveryId)
   }
 
   add(deliveryId: string, expirySeconds = 3600): void {
-    if (this.store.has(deliveryId)) {
-      return
+    // Re-scheduling a delivery id clears its previous timer so rapid
+    // consecutive calls never stack overlapping background loops.
+    const existing = this.store.get(deliveryId)
+    if (existing) {
+      clearTimeout(existing)
     }
-    const timeout = setTimeout(() => this.store.delete(deliveryId), expirySeconds * 1000)
+    const generation = (this.generations.get(deliveryId) ?? 0) + 1
+    this.generations.set(deliveryId, generation)
+    const timeout = setTimeout(() => {
+      // Guard against stale generations: only expire this delivery id if it is
+      // still the current one (it was not re-added after this timer was set).
+      if (this.generations.get(deliveryId) === generation) {
+        this.store.delete(deliveryId)
+        this.generations.delete(deliveryId)
+      }
+    }, expirySeconds * 1000)
     timeout.unref?.()
     this.store.set(deliveryId, timeout)
   }
@@ -306,6 +320,7 @@ export class InMemoryDeduplicationStore implements DeduplicationStore {
       clearTimeout(timeout)
     }
     this.store.clear()
+    this.generations.clear()
   }
 }
 
