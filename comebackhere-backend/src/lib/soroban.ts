@@ -302,6 +302,16 @@ export async function getSettlementSimulation(
   }
 }
 
+/**
+ * Sleep for `ms` milliseconds using a single `setTimeout` handle that is
+ * awaited to completion, so no timer handle outlives the sleep.
+ */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
+}
+
 export async function submitContractCall(
   client: SorobanClient,
   contractId: string,
@@ -367,7 +377,7 @@ export async function submitContractCall(
 
   const hash = sendResult.hash
   for (let i = 0; i < 10; i++) {
-    await new Promise((r) => setTimeout(r, 1000))
+    await sleep(1000)
     const getResult = await client.getTransaction(hash)
     if (getResult.status !== SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
       if (getResult.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
