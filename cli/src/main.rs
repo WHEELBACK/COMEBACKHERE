@@ -565,18 +565,19 @@ mod tests {
     // ---- Issue #227 --------------------------------------------------------
 
     #[test]
-    fn write_config_fails_when_file_exists_without_force() {
+    fn write_config_fails_when_file_exists_without_force() -> Result<()> {
         let dir = tempdir().unwrap();
         let path = dir.path().join("comebackhere.toml");
 
         let cfg = default_test_config();
-        write_config(&path, &cfg, false).expect("first write should succeed");
+        write_config(&path, &cfg, false)?;
 
         let err = write_config(&path, &cfg, false).unwrap_err();
         assert!(
             err.to_string().contains("already exists"),
             "expected 'already exists' error, got: {err}"
         );
+        Ok(())
     }
 
     #[test]
