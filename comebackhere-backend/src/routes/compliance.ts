@@ -20,6 +20,47 @@ import { assertNonEmptyAddress, isValidAllowanceExpiry } from "../lib/compliance
 
 const router = Router()
 
+// ---------------------------------------------------------------------------
+// Deterministic timer tracking (#1226)
+// ---------------------------------------------------------------------------
+
+/** All in-flight setTimeout handles created by this module. */
+const activeTimers = new Map<ReturnType<typeof setTimeout>, (err: Error) => void>()
+
+/** Generation counter used to guard stale async callbacks after teardown. */
+let timerGeneration = 0
+
+/**
+ * Returns a promise that resolves after `ms` milliseconds. The underlying
+ * setTimeout handle is registered in `activeTimers` so it can be cleared on
+ * teardown, and is removed from the map once it fires. If the timer is
+ * cleared via `clearPendingTimers`, the promise rejects.
+ */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const handle = setTimeout(() => {
+      activeTimers.delete(handle)
+      resolve()
+    }, ms)
+    activeTimers.set(handle, reject)
+  })
+}
+
+/**
+ * Clears every pending timer handle created by this module and bumps the
+ * generation so any in-flight async callback is treated as stale. Pending
+ * `delay()` promises reject. Safe to call multiple times; intended for
+ * teardown/unmount.
+ */
+export function clearPendingTimers(): void {
+  for (const [handle, reject] of activeTimers) {
+    clearTimeout(handle)
+    reject(new Error("timer cancelled on teardown"))
+  }
+  activeTimers.clear()
+  timerGeneration++
+}
+
 /**
  * @swagger
  * /compliance/audit:
@@ -147,8 +188,18 @@ export async function callComplianceOp(
 
   const hash = sendResult.hash
   let getResult: SorobanRpc.Api.GetTransactionResponse | null = null
+  // Capture the generation so a teardown (clearPendingTimers) can abort this
+  // polling loop mid-flight instead of letting a stale callback overwrite state.
+  const pollGen = timerGeneration
   for (let i = 0; i < 10; i++) {
-    await new Promise((r) => setTimeout(r, 1000))
+    if (pollGen !== timerGeneration) break
+    try {
+      await delay(1000)
+    } catch {
+      // Teardown cancelled the delay; stop polling.
+      break
+    }
+    if (pollGen !== timerGeneration) break
     try {
       getResult = await client.getTransaction(hash)
     } catch (err) {
