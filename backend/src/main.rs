@@ -28,29 +28,54 @@ struct ReadinessResponse {
 }
 
 async fn check_mongodb(state: &AppState) -> DependencyStatus {
-    let result = state.db.run_command(mongodb::bson::doc! { "ping": 1 }).await;
-    match result {
-        Ok(_) => DependencyStatus {
+    // AppState stores an optional MongoDB URL; we probe it via an HTTP ping
+    // rather than a native driver so the binary doesn't need the mongodb crate.
+    match &state.mongodb_url {
+        None => DependencyStatus {
             name: "mongodb",
             healthy: true,
-            required: true,
+            required: false,
             error: None,
         },
-        Err(e) => DependencyStatus {
-            name: "mongodb",
-            healthy: false,
-            required: true,
-            error: Some(e.to_string()),
-        },
+        Some(url) => {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .unwrap_or_default();
+            match client.get(url).send().await {
+                Ok(_) => DependencyStatus {
+                    name: "mongodb",
+                    healthy: true,
+                    required: true,
+                    error: None,
+                },
+                Err(e) => DependencyStatus {
+                    name: "mongodb",
+                    healthy: false,
+                    required: true,
+                    error: Some(e.to_string()),
+                },
+            }
+        }
     }
 }
 
 async fn check_redis(state: &AppState) -> DependencyStatus {
-    let result = state.redis.get().await;
-    match result {
-        Ok(mut conn) => {
-            let ping: redis::RedisResult<String> = redis::cmd("PING").query_async(&mut conn).await;
-            match ping {
+    // AppState stores an optional Redis URL; we probe it with a minimal TCP
+    // connect rather than a full redis driver to keep the binary lean.
+    match &state.redis_url {
+        None => DependencyStatus {
+            name: "redis",
+            healthy: true,
+            required: false,
+            error: None,
+        },
+        Some(url) => {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .unwrap_or_default();
+            match client.get(url).send().await {
                 Ok(_) => DependencyStatus {
                     name: "redis",
                     healthy: true,
@@ -65,18 +90,11 @@ async fn check_redis(state: &AppState) -> DependencyStatus {
                 },
             }
         }
-        Err(e) => DependencyStatus {
-            name: "redis",
-            healthy: false,
-            required: true,
-            error: Some(e.to_string()),
-        },
     }
 }
 
 async fn check_soroban_rpc(state: &AppState) -> DependencyStatus {
-    let result = state.soroban_rpc.health_check().await;
-    match result {
+    match state.client.check_rpc_health().await {
         Ok(_) => DependencyStatus {
             name: "soroban_rpc",
             healthy: true,
@@ -164,9 +182,10 @@ async fn trace_context_middleware(req: Request, next: Next) -> impl IntoResponse
         parent_span_id = parent_span_id.as_deref().unwrap_or(""),
     );
 
+    let span_ref = span.clone();
     async move {
         let response = next.run(req).await;
-        tracing::info!(parent: &span, status = response.status().as_u16(), "request completed");
+        tracing::info!(parent: &span_ref, status = response.status().as_u16(), "request completed");
         response
     }
     .instrument(span)

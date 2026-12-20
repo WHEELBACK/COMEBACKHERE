@@ -11,6 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
+/// Deterministic mock Stellar account used by the simulated database layer and
+/// by the unit tests that exercise account validation.
+const VALID_ACCOUNT: &str = "GPAYERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
 /// Errors that can occur during escrow operations
 #[derive(Debug, Error)]
 pub enum EscrowError {
@@ -416,7 +420,7 @@ impl EscrowAdapter {
         // For testing, we simulate a found account
         Ok(EscrowAccount {
             id: escrow_id.to_string(),
-            account: "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7".to_string(),
+            account: VALID_ACCOUNT.to_string(),
             balance: 1_000_000,
             state: EscrowState::Active,
             created_at: self.current_timestamp(),
@@ -440,6 +444,7 @@ impl Default for EscrowAdapter {
 }
 
 /// RAII guard to automatically decrement concurrent operation counter
+#[derive(Debug)]
 struct OperationGuard {
     counter: Arc<AtomicU64>,
 }
@@ -486,7 +491,7 @@ mod tests {
     #[test]
     fn test_validate_account_valid() {
         let adapter = EscrowAdapter::new();
-        let account = "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7";
+        let account = VALID_ACCOUNT;
         let result = adapter.validate_account(account);
         assert!(result.is_ok());
     }
@@ -511,7 +516,7 @@ mod tests {
         let result = adapter
             .deposit(
                 "test-escrow-1",
-                "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+                VALID_ACCOUNT,
                 1_000_000,
             )
             .await;
@@ -528,7 +533,7 @@ mod tests {
         let result = adapter
             .deposit(
                 "test-escrow-1",
-                "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+                VALID_ACCOUNT,
                 0,
             )
             .await;
@@ -542,13 +547,15 @@ mod tests {
         let result = adapter
             .deposit(
                 "",
-                "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
+                VALID_ACCOUNT,
                 1_000_000,
             )
             .await;
 
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("NullInput"));
+        assert!(matches!(
+            result.unwrap_err(),
+            EscrowError::NullInput(_)
+        ));
     }
 
     #[tokio::test]

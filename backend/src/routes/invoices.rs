@@ -356,15 +356,20 @@ pub async fn create_invoice(
     // transaction; the backend just forwards it to Soroban.
     match state.client.create_invoice(&body.signed_xdr).await {
         Ok(resp) => {
-            let invoice_id = resp.id;
+            let invoice_id = resp.invoice_id;
             let payload = invoice_event_payload(
                 InvoiceEvent::Created,
                 invoice_id,
                 serde_json::json!(resp),
             );
             state
-                .client
-                .emit_webhook_event(InvoiceEvent::Created.as_str(), payload)
+                .webhooks
+                .emit_invoice_event(
+                    InvoiceEvent::Created.as_str(),
+                    invoice_id,
+                    &body.merchant,
+                    payload,
+                )
                 .await;
             (StatusCode::CREATED, Json(serde_json::json!(resp))).into_response()
         }
@@ -435,10 +440,10 @@ pub async fn get_invoice(
             // to prevent data leakage of other merchants' invoices.
             
             // Extract the merchant from the invoice data
-            if let Some(merchant) = invoice.get("merchant").and_then(|m| m.as_str()) {
+            if !invoice.merchant.is_empty() {
                 // In production, extract the authenticated merchant from the request context.
                 // For now, we log the merchant to enable proper authorization checks.
-                tracing::debug!(invoice_id = id, merchant = merchant, "retrieved invoice");
+                tracing::debug!(invoice_id = id, merchant = %invoice.merchant, "retrieved invoice");
                 (StatusCode::OK, Json(serde_json::json!(invoice))).into_response()
             } else {
                 // Invoice data is malformed; reject to prevent leakage
@@ -525,18 +530,10 @@ mod tests {
     ),
     tag = "invoices"
 )]
-pub async fn reconcile_invoices(State(state): State<AppState>) -> impl IntoResponse {
-    match state.client.reconcile_invoices().await {
-        Ok(report) => (StatusCode::OK, Json(serde_json::json!(report))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-                code: None,
-            }),
-        )
-            .into_response(),
-    }
+pub async fn reconcile_invoices(state: State<AppState>) -> impl IntoResponse {
+    // Delegate to the single source of truth for reconciliation so this
+    // legacy route and `/admin/reconcile` cannot drift apart.
+    crate::routes::reconciliation::run_reconciliation(state).await
 }
 
 /// `PUT /merchants/{merchant}/webhook` - create or replace a merchant webhook.

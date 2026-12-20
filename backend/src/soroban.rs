@@ -12,6 +12,28 @@ const CONTRACT_NOT_FOUND: u32 = 6;
 const CONTRACT_UNAUTHORIZED: u32 = 1;
 const CONTRACT_NOT_PAID: u32 = 10;
 
+/// Typed domain errors raised by the Soroban transport layer.
+///
+/// These are deliberately distinct from the magic-string contract errors
+/// (`NOT_FOUND`, `UNAUTHORIZED`, `NOT_PAID`) returned by RPC calls so callers
+/// can downcast a failure instead of parsing its display text.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum SorobanError {
+    /// The client has no usable RPC endpoint to send a request to.
+    #[error("no Soroban RPC endpoint configured")]
+    NoRpcEndpoint,
+    /// Defensive fallback for the retry loop; the loop always returns from
+    /// inside its body before reaching this state.
+    #[error("Soroban retry budget exhausted after {attempts} attempts")]
+    RetryBudgetExhausted { attempts: u32 },
+    /// A JSON-RPC error code cannot be represented as `u32`.
+    #[error("Soroban RPC error code {value} exceeds u32 bounds")]
+    RpcCodeOverflow { value: u64 },
+    /// A ledger/invoice field cannot be represented as `u32`.
+    #[error("invoice field '{field}' value {value} exceeds u32 bounds")]
+    InvoiceFieldOverflow { field: String, value: u64 },
+}
+
 /// Maximum number of retry attempts for transient failures.
 const MAX_RETRIES: u32 = 3;
 /// Initial backoff delay in milliseconds.
@@ -134,8 +156,12 @@ where
             }
         }
     }
-    // Unreachable, but satisfies the compiler.
-    unreachable!()
+    // Defensive fallback: every loop iteration returns, but if the bounds are
+    // ever changed this must surface as a typed error instead of a panic.
+    Err(SorobanError::RetryBudgetExhausted {
+        attempts: MAX_RETRIES + 1,
+    }
+    .into())
 }
 
 /// Lightweight logging that works whether or not `tracing` is in scope.
@@ -144,7 +170,7 @@ where
 fn tracing_or_eprintln(attempt: u32, delay_ms: u64, err: &anyhow::Error) {
     eprintln!(
         "[soroban] transient error on attempt {}, retrying in {}ms: {}",
-        attempt + 1,
+        attempt.saturating_add(1),
         delay_ms,
         err
     );
@@ -291,7 +317,18 @@ impl SorobanClient {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| anyhow!("no Soroban RPC endpoint configured")))
+        Err(Self::last_rpc_error(last_err))
+    }
+
+    /// Convert the failover loop's terminal state into a deterministic error.
+    ///
+    /// `None` means no endpoint was ever attempted (invalid configuration);
+    /// `Some(err)` propagates the last transport failure unchanged.
+    fn last_rpc_error(last_err: Option<anyhow::Error>) -> anyhow::Error {
+        match last_err {
+            Some(err) => err,
+            None => SorobanError::NoRpcEndpoint.into(),
+        }
     }
 
     /// POST to a single Soroban RPC endpoint (wrapped with retry).
@@ -346,7 +383,7 @@ impl SorobanClient {
         let resp = self.rpc_post(&req).await?;
 
         if let Some(err) = resp.error {
-            let e = rpc_error_to_anyhow(&err);
+            let e = rpc_error_to_anyhow(&err)?;
             tracing::warn!(error = %e, "RPC error in get_invoice");
             return Err(e);
         }
@@ -384,7 +421,7 @@ impl SorobanClient {
         let resp = self.rpc_post(&req).await?;
 
         if let Some(err) = resp.error {
-            let e = rpc_error_to_anyhow(&err);
+            let e = rpc_error_to_anyhow(&err)?;
             tracing::warn!(error = %e, "RPC health probe failed");
             return Err(e);
         }
@@ -441,7 +478,7 @@ impl SorobanClient {
         let resp = self.rpc_post(&req).await?;
 
         if let Some(err) = resp.error {
-            let e = rpc_error_to_anyhow(&err);
+            let e = rpc_error_to_anyhow(&err)?;
             tracing::error!(error = %e, "sendTransaction RPC error in create_invoice");
             return Err(e);
         }
@@ -513,7 +550,7 @@ impl SorobanClient {
         let resp = self.rpc_post(&req).await?;
 
         if let Some(err) = resp.error {
-            let e = rpc_error_to_anyhow(&err);
+            let e = rpc_error_to_anyhow(&err)?;
             tracing::error!(error = %e, "sendTransaction RPC error in pay_invoice");
             return Err(e);
         }
@@ -572,7 +609,7 @@ impl SorobanClient {
         let resp = self.rpc_post(&req).await?;
 
         if let Some(err) = resp.error {
-            let e = rpc_error_to_anyhow(&err);
+            let e = rpc_error_to_anyhow(&err)?;
             tracing::error!(error = %e, "sendTransaction RPC error in cancel_invoice");
             return Err(e);
         }
@@ -633,7 +670,7 @@ impl SorobanClient {
         let resp = self.rpc_post(&req).await?;
 
         if let Some(err) = resp.error {
-            let e = rpc_error_to_anyhow(&err);
+            let e = rpc_error_to_anyhow(&err)?;
             tracing::error!(error = %e, "sendTransaction RPC error in refund_invoice");
             return Err(e);
         }
@@ -659,17 +696,25 @@ impl SorobanClient {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn rpc_error_to_anyhow(err: &Value) -> anyhow::Error {
-    let code = err
-        .get("code")
-        .and_then(|c| c.as_u64())
-        .map(|c| c as u32);
-    match code {
+/// Convert a JSON-RPC error code to `u32` with fallible, non-truncating
+/// conversion. Out-of-range codes fail closed with a typed error.
+fn rpc_error_code(err: &Value) -> std::result::Result<Option<u32>, SorobanError> {
+    match err.get("code").and_then(|c| c.as_u64()) {
+        Some(value) => u32::try_from(value)
+            .map(Some)
+            .map_err(|_| SorobanError::RpcCodeOverflow { value }),
+        None => Ok(None),
+    }
+}
+
+fn rpc_error_to_anyhow(err: &Value) -> std::result::Result<anyhow::Error, SorobanError> {
+    let code = rpc_error_code(err)?;
+    Ok(match code {
         Some(c) if c == CONTRACT_NOT_FOUND => anyhow!("NOT_FOUND"),
         Some(c) if c == CONTRACT_UNAUTHORIZED => anyhow!("UNAUTHORIZED"),
         Some(c) if c == CONTRACT_NOT_PAID => anyhow!("NOT_PAID"),
         _ => anyhow!("RPC error: {}", err),
-    }
+    })
 }
 
 fn parse_invoice_result(result: &Value, invoice_id: u64) -> Result<InvoiceResponse> {
@@ -692,15 +737,24 @@ fn parse_invoice_result(result: &Value, invoice_id: u64) -> Result<InvoiceRespon
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
     };
-    let get_u32 = |key: &str| -> Option<u32> {
-        map.iter()
+    let get_u32 = |key: &str| -> std::result::Result<Option<u32>, SorobanError> {
+        let value = map
+            .iter()
             .find(|e| e.get("key").and_then(|k| k.as_str()) == Some(key))
             .and_then(|e| e.get("val"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32)
+            .and_then(|v| v.as_u64());
+        match value {
+            Some(value) => u32::try_from(value).map(Some).map_err(|_| {
+                SorobanError::InvoiceFieldOverflow {
+                    field: key.to_string(),
+                    value,
+                }
+            }),
+            None => Ok(None),
+        }
     };
 
-    let status = get_u32("status")
+    let status = get_u32("status")?
         .and_then(InvoiceStatus::from_u32)
         .unwrap_or(InvoiceStatus::Pending);
 
@@ -749,6 +803,139 @@ mod tests {
         },
     };
     use tokio::net::TcpListener;
+
+    // -----------------------------------------------------------------------
+    // Typed-error regression tests (#1215)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn missing_rpc_endpoint_returns_deterministic_typed_error() {
+        let err = SorobanClient::last_rpc_error(None);
+        assert_eq!(
+            err.downcast_ref::<SorobanError>(),
+            Some(&SorobanError::NoRpcEndpoint),
+            "missing endpoint must surface a typed domain error, not a panic"
+        );
+        assert_eq!(err.to_string(), "no Soroban RPC endpoint configured");
+    }
+
+    #[test]
+    fn last_rpc_error_preserves_the_original_transport_failure() {
+        let err = SorobanClient::last_rpc_error(Some(anyhow!("connection refused")));
+        assert!(err.downcast_ref::<SorobanError>().is_none());
+        assert_eq!(err.to_string(), "connection refused");
+    }
+
+    // -----------------------------------------------------------------------
+    // Narrowing-cast boundary tests (#1214)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rpc_error_code_accepts_zero_and_u32_max() {
+        assert_eq!(rpc_error_code(&json!({ "code": 0 })).unwrap(), Some(0));
+        assert_eq!(
+            rpc_error_code(&json!({ "code": u32::MAX })).unwrap(),
+            Some(u32::MAX)
+        );
+        assert_eq!(rpc_error_code(&json!({})).unwrap(), None);
+    }
+
+    #[test]
+    fn rpc_error_code_rejects_out_of_range_values() {
+        let out_of_range = [u32::MAX as u64 + 1, i64::MAX as u64, u64::MAX];
+        for value in out_of_range {
+            let err = rpc_error_code(&json!({ "code": value }))
+                .expect_err("out-of-range codes must fail closed");
+            assert_eq!(err, SorobanError::RpcCodeOverflow { value });
+            assert!(rpc_error_to_anyhow(&json!({ "code": value })).is_err());
+        }
+    }
+
+    #[test]
+    fn rpc_error_preserves_contract_mapping_for_valid_codes() {
+        assert_eq!(
+            rpc_error_to_anyhow(&json!({ "code": 6 }))
+                .unwrap()
+                .to_string(),
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            rpc_error_to_anyhow(&json!({ "code": 1 }))
+                .unwrap()
+                .to_string(),
+            "UNAUTHORIZED"
+        );
+        assert_eq!(
+            rpc_error_to_anyhow(&json!({ "code": 10 }))
+                .unwrap()
+                .to_string(),
+            "NOT_PAID"
+        );
+    }
+
+    #[test]
+    fn invoice_status_accepts_zero_and_u32_max_without_truncation() {
+        for value in [0u64, u32::MAX as u64] {
+            let result = json!({ "map": [{ "key": "status", "val": value }] });
+            let invoice = parse_invoice_result(&result, 7)
+                .unwrap_or_else(|err| panic!("valid status {value} must parse: {err}"));
+            assert_eq!(invoice.id, 7);
+        }
+    }
+
+    #[test]
+    fn invoice_status_out_of_range_returns_typed_bounds_error() {
+        let value = i64::MAX as u64;
+        let result = json!({ "map": [{ "key": "status", "val": value }] });
+        let err = parse_invoice_result(&result, 7)
+            .expect_err("out-of-range status must not be silently truncated");
+        assert_eq!(
+            err.downcast_ref::<SorobanError>(),
+            Some(&SorobanError::InvoiceFieldOverflow {
+                field: "status".to_string(),
+                value,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn with_retry_non_transient_error_is_returned_without_panicking() {
+        let attempts = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&attempts);
+        let result = with_retry(|| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(anyhow!("NOT_FOUND"))
+            }
+        })
+        .await;
+
+        let err = result.expect_err("contract-level error must fail immediately");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(err.to_string(), "NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn with_retry_recovers_on_a_later_attempt() {
+        let attempts = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&attempts);
+        let result = with_retry(|| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    Err(anyhow!("request timed out"))
+                } else {
+                    Ok(42)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result.expect("transient error should be retried"), 42);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
 
     // -----------------------------------------------------------------------
     // Unit tests for `is_transient`

@@ -288,14 +288,11 @@ mod tests {
     use std::time::Duration;
 
     fn make_app() -> Router {
-        let state = AppState {
-            client: Arc::new(SorobanClient::new(
-                "http://127.0.0.1:19999/soroban/rpc".to_string(),
-                "CONTRACT_ID".to_string(),
-                "https://horizon.stellar.org".to_string(),
-            )),
-            idempotency: IdempotencyStore::new(Duration::from_secs(86_400)),
-        };
+        let state = AppState::new(
+            "http://127.0.0.1:19999/soroban/rpc".to_string(),
+            "CONTRACT_ID".to_string(),
+            "https://horizon.stellar.org".to_string(),
+        );
         Router::new()
             .route("/invoices/:id", get(get_invoice))
             .route("/invoices/:id/pay", post(pay_invoice))

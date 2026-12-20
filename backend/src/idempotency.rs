@@ -105,24 +105,26 @@ impl IdempotencyStore {
     /// primitive webhook receivers use to dedupe by delivery/event id so that
     /// retries do not double-process a payload.
     pub fn try_claim(&self, key: String) -> bool {
-        // Evict a stale entry first so an expired key can be reclaimed.
+        // A live entry means this delivery was already claimed: reject the
+        // duplicate instead of treating the existing placeholder as a new win.
         if let Some(entry) = self.inner.get(&key) {
-            if entry.recorded_at.elapsed() >= self.ttl {
-                drop(entry);
-                self.inner.remove(&key);
+            if entry.recorded_at.elapsed() < self.ttl {
+                return false;
             }
         }
-        self.inner
-            .entry(key)
-            .or_insert_with(|| CachedResponse {
+
+        // Stale entries are safe to replace with a fresh claim.
+        self.inner.remove(&key);
+        self.inner.insert(
+            key,
+            CachedResponse {
                 status: 0,
                 body: serde_json::Value::Null,
                 recorded_at: Instant::now(),
-            })
-            .recorded_at
-            .elapsed()
-            < self.ttl
-            && self.inner.get(&key).map(|e| e.status == 0).unwrap_or(false)
+                payload_hash: String::new(),
+            },
+        );
+        true
     }
 
     /// Remove every entry whose TTL has elapsed. Called both lazily on lookup
@@ -130,6 +132,17 @@ impl IdempotencyStore {
     /// entries are evicted even when they are never looked up again.
     pub fn purge_expired(&self) {
         self.inner.retain(|_, entry| entry.recorded_at.elapsed() < self.ttl);
+    }
+
+    /// Return the number of entries currently in the store (including any that
+    /// have not yet been evicted). Primarily used for testing.
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Return `true` if the store contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
     }
 }
 
@@ -158,7 +171,7 @@ mod tests {
 
         // A fresh entry must survive until its TTL elapses.
         let fresh_key = "pay:1:fresh".to_string();
-        store.insert(fresh_key.clone(), 200, serde_json::json!({"ok": true}));
+        store.insert(fresh_key.clone(), 200, serde_json::json!({"ok": true}), String::new());
         assert!(store.inner.contains_key(&fresh_key));
 
         // Let a sweeper run past the TTL and confirm eviction happens on its
@@ -176,7 +189,7 @@ mod tests {
         let ttl = Duration::from_secs(60);
         let store = IdempotencyStore::new_with_sweep_interval(ttl, Duration::from_secs(3600));
 
-        store.insert("pay:2:live".to_string(), 200, serde_json::json!({"ok": true}));
+        store.insert("pay:2:live".to_string(), 200, serde_json::json!({"ok": true}), String::new());
         store.purge_expired();
         assert_eq!(store.inner.len(), 1);
     }
@@ -187,7 +200,7 @@ mod tests {
         let ttl = Duration::from_millis(20);
         let store = IdempotencyStore::new_with_sweep_interval(ttl, Duration::from_secs(3600));
 
-        store.insert("pay:3:stale".to_string(), 200, serde_json::json!({"ok": true}));
+        store.insert("pay:3:stale".to_string(), 200, serde_json::json!({"ok": true}), String::new());
         // Backdate the entry past its TTL.
         {
             let mut entry = store.inner.get_mut("pay:3:stale").unwrap();

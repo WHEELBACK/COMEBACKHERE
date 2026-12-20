@@ -29,6 +29,25 @@ use crate::TrustedProxies;
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
+/// Default number of requests allowed per window.
+const DEFAULT_MAX_REQUESTS: u64 = 60;
+/// Default window length in seconds.
+const DEFAULT_WINDOW_SECS: u64 = 60;
+
+/// Typed configuration errors for rate-limit environment variables.
+///
+/// Invalid external input is reported as a deterministic domain error instead
+/// of being silently coerced or triggering a panic.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RateLimitConfigError {
+    /// The environment variable is present but cannot be parsed as `u64`.
+    #[error("invalid {name}: '{value}' is not a non-negative integer")]
+    InvalidValue { name: &'static str, value: String },
+    /// A zero value would disable all requests or create a zero-length window.
+    #[error("{name} must be greater than zero")]
+    ZeroValue { name: &'static str },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RateLimitConfig {
     /// Maximum number of requests allowed per `window`.
@@ -40,24 +59,64 @@ pub struct RateLimitConfig {
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            max_requests: 60,
-            window: Duration::from_secs(60),
+            max_requests: DEFAULT_MAX_REQUESTS,
+            window: Duration::from_secs(DEFAULT_WINDOW_SECS),
         }
     }
 }
 
 impl RateLimitConfig {
+    /// Parse one positive `u64` environment variable.
+    ///
+    /// A missing variable uses `default`; a present-but-malformed or zero
+    /// value maps to a descriptive [`RateLimitConfigError`] via `ok_or`.
+    fn parse_env_u64(
+        name: &'static str,
+        default: u64,
+    ) -> std::result::Result<u64, RateLimitConfigError> {
+        let raw = match std::env::var(name) {
+            Ok(raw) => raw,
+            Err(std::env::VarError::NotPresent) => return Ok(default),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(RateLimitConfigError::InvalidValue {
+                    name,
+                    value: String::from("<non-unicode>"),
+                })
+            }
+        };
+
+        let value = raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| RateLimitConfigError::InvalidValue { name, value: raw })?;
+
+        if value == 0 {
+            return Err(RateLimitConfigError::ZeroValue { name });
+        }
+        Ok(value)
+    }
+
     /// Read configuration from the `RATE_LIMIT_POINTS` / `RATE_LIMIT_DURATION`
-    /// environment variables, falling back to 60 req / 60 s.
+    /// environment variables, returning a typed error on invalid input.
+    pub fn try_from_env() -> std::result::Result<Self, RateLimitConfigError> {
+        let max_requests = Self::parse_env_u64("RATE_LIMIT_POINTS", DEFAULT_MAX_REQUESTS)?;
+        let secs = Self::parse_env_u64("RATE_LIMIT_DURATION", DEFAULT_WINDOW_SECS)?;
+        Ok(Self {
+            max_requests,
+            window: Duration::from_secs(secs),
+        })
+    }
+
+    /// Read configuration from the environment, falling back to 60 req / 60 s.
+    ///
+    /// This preserves the legacy deployment behaviour (each invalid variable
+    /// falls back independently). Callers that need to distinguish malformed
+    /// configuration should use [`Self::try_from_env`].
     pub fn from_env() -> Self {
-        let max_requests = std::env::var("RATE_LIMIT_POINTS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(60);
-        let secs = std::env::var("RATE_LIMIT_DURATION")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(60);
+        let max_requests = Self::parse_env_u64("RATE_LIMIT_POINTS", DEFAULT_MAX_REQUESTS)
+            .unwrap_or(DEFAULT_MAX_REQUESTS);
+        let secs = Self::parse_env_u64("RATE_LIMIT_DURATION", DEFAULT_WINDOW_SECS)
+            .unwrap_or(DEFAULT_WINDOW_SECS);
         Self {
             max_requests,
             window: Duration::from_secs(secs),
@@ -616,16 +675,16 @@ mod tests {
         let window = Duration::from_millis(100);
         let mut bucket = Bucket::new();
 
-        // Two requests inside the window are allowed (max = 3).
-        assert!(bucket.check_and_record(t0, window, 3).0);
-        assert!(bucket.check_and_record(t0 + Duration::from_millis(50), window, 3).0);
+        // Two requests inside the window are allowed (max = 2).
+        assert!(bucket.check_and_record(t0, window, 2).0);
+        assert!(bucket.check_and_record(t0 + Duration::from_millis(50), window, 2).0);
 
         // A third request still inside the window fills the bucket → blocked.
-        assert!(!bucket.check_and_record(t0 + Duration::from_millis(60), window, 3).0);
+        assert!(!bucket.check_and_record(t0 + Duration::from_millis(60), window, 2).0);
 
         // After t0 + window, the first entries expire, so a slot frees up and
         // the rolling window allows the request again.
-        assert!(bucket.check_and_record(t0 + Duration::from_millis(150), window, 3).0);
+        assert!(bucket.check_and_record(t0 + Duration::from_millis(150), window, 2).0);
     }
 
     #[test]
@@ -827,35 +886,110 @@ mod tests {
         assert_eq!(cfg.window, Duration::from_secs(60));
     }
 
+    // ── try_from_env typed-error coverage (#1208) ────────────────────────────
+
+    #[test]
+    fn test_try_from_env_parses_valid_values() {
+        let _guard = env_guard().lock().expect("env guard must not be poisoned");
+        let old_points = std::env::var("RATE_LIMIT_POINTS").ok();
+        let old_duration = std::env::var("RATE_LIMIT_DURATION").ok();
+        std::env::set_var("RATE_LIMIT_POINTS", "120");
+        std::env::set_var("RATE_LIMIT_DURATION", "30");
+
+        let cfg = RateLimitConfig::try_from_env();
+
+        restore_env("RATE_LIMIT_POINTS", old_points);
+        restore_env("RATE_LIMIT_DURATION", old_duration);
+
+        let cfg = cfg.expect("valid env values must produce a config");
+        assert_eq!(cfg.max_requests, 120);
+        assert_eq!(cfg.window, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn test_try_from_env_rejects_malformed_points_with_typed_error() {
+        let _guard = env_guard().lock().expect("env guard must not be poisoned");
+        let old_points = std::env::var("RATE_LIMIT_POINTS").ok();
+        std::env::set_var("RATE_LIMIT_POINTS", "not-a-number");
+
+        let err = RateLimitConfig::try_from_env().expect_err("malformed input must fail closed");
+
+        restore_env("RATE_LIMIT_POINTS", old_points);
+        assert_eq!(
+            err,
+            RateLimitConfigError::InvalidValue {
+                name: "RATE_LIMIT_POINTS",
+                value: "not-a-number".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_try_from_env_rejects_zero_duration_with_typed_error() {
+        let _guard = env_guard().lock().expect("env guard must not be poisoned");
+        let old_duration = std::env::var("RATE_LIMIT_DURATION").ok();
+        std::env::set_var("RATE_LIMIT_DURATION", "0");
+
+        let err = RateLimitConfig::try_from_env().expect_err("zero window must fail closed");
+
+        restore_env("RATE_LIMIT_DURATION", old_duration);
+        assert_eq!(
+            err,
+            RateLimitConfigError::ZeroValue {
+                name: "RATE_LIMIT_DURATION",
+            }
+        );
+    }
+
     // ── Concurrent requests ──────────────────────────────────────────────────
 
     #[tokio::test]
     async fn test_concurrent_requests_share_rate_limit_per_ip() {
-        let server = make_server(5, 60);
-        let mut handles = vec![];
+        // All servers share one bucket store; `TestServer` itself is not
+        // `Sync`, so each task owns its server while contention happens on the
+        // store exactly as it does in production.
+        let store = new_store();
+        let config = RateLimitConfig {
+            max_requests: 5,
+            window: Duration::from_secs(60),
+        };
+        // `axum_test` request futures are not `Send`, so drive the concurrent
+        // tasks on a `LocalSet` (the `#[tokio::test]` runtime is current-thread).
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut handles = vec![];
 
-        // Spawn 8 concurrent tasks from the same IP, limit is 5.
-        for _ in 0..8 {
-            let server = server.clone();
-            let handle = tokio::spawn(async move { server.get("/ping").await });
-            handles.push(handle);
-        }
+                // Spawn 8 concurrent tasks from the same IP, limit is 5.
+                for _ in 0..8 {
+                    let layer = RateLimiterLayer::new(store.clone(), config);
+                    let app = Router::new()
+                        .route("/ping", get(|| async { "pong" }))
+                        .layer(layer);
+                    handles.push(tokio::task::spawn_local(async move {
+                        TestServer::new(app)
+                            .expect("test server should start")
+                            .get("/ping")
+                            .await
+                    }));
+                }
 
-        let mut allowed_count = 0;
-        let mut blocked_count = 0;
+                let mut allowed_count = 0;
+                let mut blocked_count = 0;
 
-        for handle in handles {
-            let resp = handle.await.expect("task should complete");
-            if resp.status_code() == StatusCode::TOO_MANY_REQUESTS {
-                blocked_count += 1;
-            } else {
-                allowed_count += 1;
-            }
-        }
+                for handle in handles {
+                    let resp = handle.await.expect("task should complete");
+                    if resp.status_code() == StatusCode::TOO_MANY_REQUESTS {
+                        blocked_count += 1;
+                    } else {
+                        allowed_count += 1;
+                    }
+                }
 
-        // With limit of 5, exactly 5 should pass and 3 should be blocked.
-        assert_eq!(allowed_count, 5, "exactly 5 concurrent requests should be allowed");
-        assert_eq!(blocked_count, 3, "exactly 3 concurrent requests should be blocked");
+                // With limit of 5, exactly 5 should pass and 3 should be blocked.
+                assert_eq!(allowed_count, 5, "exactly 5 concurrent requests should be allowed");
+                assert_eq!(blocked_count, 3, "exactly 3 concurrent requests should be blocked");
+            })
+            .await;
     }
 
     #[tokio::test]

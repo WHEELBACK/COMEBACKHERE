@@ -70,6 +70,7 @@ fn payload_too_large() -> Response {
 ///     ValidatedBody(body): ValidatedBody<PayRequest>,
 /// ) -> impl IntoResponse { /* … */ }
 /// ```
+#[derive(Debug)]
 pub struct ValidatedBody<T>(pub T);
 
 #[async_trait]
@@ -148,8 +149,9 @@ where
             Ok(Json(value)) => Ok(ValidatedBody(value)),
             Err(rejection) => {
                 let message = rejection.body_text();
-                // Check if error is due to payload being too large
-                if message.contains("body") || message.contains("limit") {
+                // Classify by the extractor's status rather than by message
+                // text: JSON syntax errors also mention the request "body".
+                if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     return Err(payload_too_large());
                 }
                 Err(unprocessable(format!("Invalid request body: {message}")))
