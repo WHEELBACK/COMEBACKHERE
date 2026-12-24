@@ -3,7 +3,7 @@
 //! Tests cover edge cases, high-load scenarios, and error handling.
 
 use comebackhere_backend::fee_distributor::{
-    FeeCalculation, FeeDistributor, FeeDistributorConfig, FeeDistributorError, DistributionStatus,
+    DistributionStatus, FeeCalculation, FeeDistributor, FeeDistributorConfig, FeeDistributorError,
 };
 
 #[test]
@@ -164,11 +164,7 @@ fn test_distribution_lifecycle() {
 
     // Queue a distribution
     let dist = distributor
-        .queue_distribution(
-            "dist-1".to_string(),
-            "merchant-1".to_string(),
-            100_000,
-        )
+        .queue_distribution("dist-1".to_string(), "merchant-1".to_string(), 100_000)
         .unwrap();
 
     assert_eq!(dist.status, DistributionStatus::Pending);
@@ -182,12 +178,9 @@ fn test_distribution_lifecycle() {
 
     // Mark as failed (on another distribution)
     let dist2 = distributor
-        .queue_distribution(
-            "dist-2".to_string(),
-            "merchant-2".to_string(),
-            100_000,
-        )
+        .queue_distribution("dist-2".to_string(), "merchant-2".to_string(), 100_000)
         .unwrap();
+    assert_eq!(dist2.status, DistributionStatus::Pending);
 
     assert!(distributor
         .mark_failed("dist-2", "network error".to_string())
@@ -388,7 +381,7 @@ fn test_high_load_queue_never_exceeds_capacity() {
         handle.join().expect("worker thread must not panic");
     }
 
-    let depth = distributor.queue_depth().unwrap();
+    let depth = distributor.queue_depth().expect("queue depth readable");
     assert!(
         depth <= max_queue_depth,
         "queue depth {} exceeded capacity {}",
@@ -406,11 +399,8 @@ fn test_duplicate_distribution_id_handling() {
         .is_ok());
 
     // Re-queueing the same id must not panic and must not corrupt state.
-    let second = distributor.queue_distribution(
-        "dup-1".to_string(),
-        "merchant-1".to_string(),
-        100_000,
-    );
+    let second =
+        distributor.queue_distribution("dup-1".to_string(), "merchant-1".to_string(), 100_000);
     match second {
         Ok(_) | Err(_) => {}
     }

@@ -90,6 +90,14 @@ fn payload_limit_unrepresentable() -> Response {
 #[derive(Debug)]
 pub struct ValidatedBody<T>(pub T);
 
+// `Debug` is required so tests can call `unwrap`/`unwrap_err` on extraction
+// results without a blanket manual implementation.
+impl<T: std::fmt::Debug> std::fmt::Debug for ValidatedBody<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ValidatedBody").field(&self.0).finish()
+    }
+}
+
 #[async_trait]
 impl<T, S> FromRequest<S> for ValidatedBody<T>
 where
@@ -181,7 +189,10 @@ where
                 if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     return Err(payload_too_large());
                 }
-                Err(unprocessable(format!("Invalid request body: {message}")))
+                Err(unprocessable(format!(
+                    "Invalid request body: {}",
+                    rejection.body_text()
+                )))
             }
         }
     }
@@ -705,7 +716,10 @@ mod tests {
 
     #[test]
     fn rate_limit_key_treats_blank_identity_as_anonymous() {
-        assert_eq!(RateLimitKey::from_verified(Some("")), RateLimitKey::Anonymous);
+        assert_eq!(
+            RateLimitKey::from_verified(Some("")),
+            RateLimitKey::Anonymous
+        );
         assert_eq!(
             RateLimitKey::from_verified(Some("   ")),
             RateLimitKey::Anonymous

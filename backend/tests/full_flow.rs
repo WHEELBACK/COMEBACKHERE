@@ -24,8 +24,8 @@ use std::{
 };
 use tokio::net::TcpListener;
 
-const MERCHANT: &str = "GMERCHANT0000000000000000000000000000000000000000000000000000";
-const PAYER: &str = "GPAYER0000000000000000000000000000000000000000000000000000";
+const MERCHANT: &str = "GMERCHANT22222222222222222222222222222222222222222222222";
+const PAYER: &str = "GPAYER22222222222222222222222222222222222222222222222222";
 const CONTRACT_ID: &str = "CONTRACT_ID";
 
 /// Simulated on-chain invoice state kept by the mock RPC.
@@ -61,10 +61,7 @@ fn invoice_map(status: u32) -> Value {
 ///   `create` / `pay` / `refund` marker embedded in the test's `signed_xdr`
 ///   payloads (real XDR would encode the contract function name instead).
 fn handle_rpc(chain: &Mutex<MockChain>, payload: &Value) -> impl axum::response::IntoResponse {
-    let method = payload
-        .get("method")
-        .and_then(|m| m.as_str())
-        .unwrap_or("");
+    let method = payload.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
     let body = match method {
         "getLatestLedger" => json!({
@@ -175,7 +172,10 @@ async fn full_lifecycle_health_create_pay_refund() {
     assert_eq!(health.status_code(), StatusCode::OK);
     let health_body: Value = health.json();
     assert_eq!(health_body["status"], "healthy");
-    assert_eq!(health_body["dependencies"]["soroban_rpc"]["status"], "healthy");
+    assert_eq!(
+        health_body["dependencies"]["soroban_rpc"]["status"],
+        "healthy"
+    );
     assert_eq!(health_body["dependencies"]["horizon"]["status"], "healthy");
 
     // ── 2. Create an invoice ────────────────────────────────────────────────
@@ -232,7 +232,11 @@ async fn full_lifecycle_health_create_pay_refund() {
         .post(&format!("/invoices/{invoice_id}/refund"))
         .json(&json!({ "payer": PAYER, "signed_xdr": "AAAA==refund-invoice-1" }))
         .await;
-    assert_eq!(refund.status_code(), StatusCode::OK, "refund should succeed");
+    assert_eq!(
+        refund.status_code(),
+        StatusCode::OK,
+        "refund should succeed"
+    );
     let refund_body: Value = refund.json();
     assert_eq!(refund_body["status"], "refund_requested");
     assert_eq!(refund_body["transaction_hash"], "refund-tx-1");
@@ -281,7 +285,12 @@ fn sign_challenge(challenge: &str) -> String {
 }
 
 /// Authenticate with a signed challenge and return the bearer token.
-async fn authenticate(server: &TestServer, account: &str, challenge: &str, signature: &str) -> Value {
+async fn authenticate(
+    server: &TestServer,
+    account: &str,
+    challenge: &str,
+    signature: &str,
+) -> Value {
     let resp = server
         .post("/auth/verify")
         .json(&json!({
@@ -378,9 +387,7 @@ async fn auth_flow_rejects_expired_challenge() {
     let challenge = challenge_body["challenge"].as_str().unwrap().to_string();
 
     // Wait past the challenge TTL, then attempt to verify.
-    let ttl_secs = challenge_body["expires_in_seconds"]
-        .as_u64()
-        .unwrap_or(300);
+    let ttl_secs = challenge_body["expires_in_seconds"].as_u64().unwrap_or(300);
     tokio::time::sleep(std::time::Duration::from_secs(ttl_secs + 1)).await;
 
     let resp = server

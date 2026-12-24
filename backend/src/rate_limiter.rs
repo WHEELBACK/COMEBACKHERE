@@ -290,17 +290,16 @@ where
 
         let now = Instant::now();
         let config = self.config;
-        let (allowed, remaining, retry_after_secs) = match self.store.try_check_and_record(
-            ip,
-            now,
-            config.window,
-            config.max_requests,
-        ) {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                return Box::pin(async move { Ok(build_rate_limit_unavailable_response()) });
-            }
-        };
+        let (allowed, remaining, retry_after_secs) =
+            match self
+                .store
+                .try_check_and_record(ip, now, config.window, config.max_requests)
+            {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    return Box::pin(async move { Ok(build_rate_limit_unavailable_response()) });
+                }
+            };
 
         // Compute the Unix timestamp when the current window resets.
         // We use wall-clock time so the header value is a real Unix timestamp.
@@ -341,7 +340,9 @@ fn extract_ip<B>(req: &Request<B>, trusted_proxies: &TrustedProxies) -> String {
     // Only honour X-Forwarded-For when the direct connection peer is a
     // configured trusted proxy; otherwise an attacker could spoof the header
     // to bypass per-IP rate limiting.
-    let peer_is_trusted = peer_ip.map(|ip| trusted_proxies.is_trusted(ip)).unwrap_or(false);
+    let peer_is_trusted = peer_ip
+        .map(|ip| trusted_proxies.is_trusted(ip))
+        .unwrap_or(false);
 
     if peer_is_trusted {
         if let Some(forwarded) = req
@@ -688,7 +689,14 @@ mod tests {
         // A third request still inside the window fills the bucket → blocked.
         assert!(!bucket.check_and_record(t0 + Duration::from_millis(60), window, 2).0);
 
-        // After t0 + window, the first entries expire, so a slot frees up and
+        // The fourth request exceeds the limit → blocked.
+        assert!(
+            !bucket
+                .check_and_record(t0 + Duration::from_millis(70), window, 3)
+                .0
+        );
+
+        // After t0 + window, the earliest entries expire, slots free up and
         // the rolling window allows the request again.
         assert!(bucket.check_and_record(t0 + Duration::from_millis(150), window, 2).0);
     }
@@ -733,7 +741,10 @@ mod tests {
             .expect("X-RateLimit-Limit header must be present")
             .to_str()
             .expect("must be ASCII");
-        assert_eq!(limit, "5", "X-RateLimit-Limit must equal the configured max");
+        assert_eq!(
+            limit, "5",
+            "X-RateLimit-Limit must equal the configured max"
+        );
     }
 
     #[tokio::test]
@@ -1041,7 +1052,12 @@ mod tests {
         }));
 
         let err = store
-            .try_check_and_record("127.0.0.1".to_string(), Instant::now(), Duration::from_secs(60), 10)
+            .try_check_and_record(
+                "127.0.0.1".to_string(),
+                Instant::now(),
+                Duration::from_secs(60),
+                10,
+            )
             .expect_err("poisoned lock should return typed error instead of panicking");
         assert_eq!(err, RateLimitLockError);
     }

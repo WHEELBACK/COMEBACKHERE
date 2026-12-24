@@ -7,7 +7,7 @@
 //! - Concurrent operation safety
 //! - State machine transitions
 
-use comebackhere_backend::escrow_adapter::{EscrowAdapter, EscrowConfig, EscrowError, EscrowState};
+use comebackhere_backend::escrow_adapter::{EscrowAdapter, EscrowConfig, EscrowState};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -451,14 +451,12 @@ async fn test_invalid_stellar_account_format() {
 
     let invalid_accounts = vec![
         "ABRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7", // Wrong prefix
-        "GBRPYHIL", // Too short
+        "GBRPYHIL",                                                // Too short
         "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7!", // Invalid character
     ];
 
     for account in invalid_accounts {
-        let result = adapter
-            .deposit("escrow-1", account, 1_000_000)
-            .await;
+        let result = adapter.deposit("escrow-1", account, 1_000_000).await;
 
         assert!(result.is_err(), "Account {} should be invalid", account);
     }
@@ -540,7 +538,10 @@ async fn test_error_messages_informative() {
     assert!(!err1.to_string().is_empty());
 
     // Invalid account error
-    let err2 = adapter.deposit("e2", "INVALID", 1_000_000).await.unwrap_err();
+    let err2 = adapter
+        .deposit("e2", "INVALID", 1_000_000)
+        .await
+        .unwrap_err();
     assert!(!err2.to_string().is_empty());
     assert!(err2.to_string().contains("Invalid"));
 
@@ -626,5 +627,8 @@ async fn test_modified_at_timestamp_updated() {
 
     let escrow2 = adapter.lock("escrow-1").await.unwrap();
 
-    assert!(escrow2.modified_at >= escrow1.modified_at, "modified_at should be updated");
+    assert!(
+        escrow2.modified_at >= escrow1.modified_at,
+        "modified_at should be updated"
+    );
 }
