@@ -132,7 +132,7 @@ impl FeeDistributor {
     }
 
     /// Calculate fees for a given gross amount.
-    pub fn calculate_fees(&self, gross_amount:u64) -> Result<FeeCalculation, FeeDistributorError> {
+    pub fn calculate_fees(&self, gross_amount: u64) -> Result<FeeCalculation, FeeDistributorError> {
         // Validate input
         if gross_amount == 0 {
             return Err(FeeDistributorError::ZeroAmount);
@@ -144,9 +144,17 @@ impl FeeDistributor {
         Self::validate_fee_percentage(self.config.fee_percentage_ppt)?;
 
         // Calculate fee based on percentage using checked arithmetic.
-        // Use u128 intermediate to avoid overflow for large gross amounts.
-        let fee_from_percentage = (gross_amount as u128)
-            .checked_mul(self.config.fee_percentage_ppt as u128)
+        // Widening conversions use TryFrom so no cast can ever silently
+        // truncate or wrap; widening u64/u32 -> u128 is infallible today,
+        // but the fallible form keeps this guarantee if widths change.
+        // The narrowing back to u64 fails closed with AmountOverflow.
+        let gross_wide = u128::try_from(gross_amount)
+            .map_err(|_| FeeDistributorError::AmountOverflow)?;
+        let percentage_wide = u128::try_from(self.config.fee_percentage_ppt)
+            .map_err(|_| FeeDistributorError::AmountOverflow)?;
+
+        let fee_from_percentage = gross_wide
+            .checked_mul(percentage_wide)
             .and_then(|f| f.checked_div(1000))
             .and_then(|f| u64::try_from(f).ok())
             .ok_or(FeeDistributorError::AmountOverflow)?;
@@ -176,9 +184,10 @@ impl FeeDistributor {
     pub fn validate_fee_percentage(percentage_ppt: u32) -> Result<(), FeeDistributorError> {
         // Percentage should be between 0 and 100,000 (0% to 10,000%)
         if percentage_ppt > 100_000 {
-            return Err(FeeDistributorError::InvalidFeePercentage(
-                format!("percentage {} exceeds maximum 100000", percentage_ppt),
-            ));
+            return Err(FeeDistributorError::InvalidFeePercentage(format!(
+                "percentage {} exceeds maximum 100000",
+                percentage_ppt
+            )));
         }
         Ok(())
     }
@@ -234,9 +243,7 @@ impl FeeDistributor {
         let calculation = self.calculate_fees(amount)?;
 
         // Check concurrency limits
-        let active = self
-            .active_count
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let active = self.active_count.load(std::sync::atomic::Ordering::Relaxed);
         if active >= self.config.max_concurrent_distributions {
             return Err(FeeDistributorError::ConcurrencyLimitExceeded);
         }
@@ -330,11 +337,20 @@ impl FeeDistributor {
 
     /// Safely decrement the active counter without underflowing.
     fn decrement_active(&self) {
-        let _ = self.active_count.fetch_update(
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-            |current| current.checked_sub(1),
-        );
+        // Only subtract when the observed count is non-zero, so a stray
+        // decrement can never wrap the counter.
+        let mut current = self.active_count.load(std::sync::atomic::Ordering::Relaxed);
+        while current > 0 {
+            match self.active_count.compare_exchange_weak(
+                current,
+                current - 1,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Get the status of a distribution.
@@ -348,15 +364,12 @@ impl FeeDistributor {
             .iter()
             .find(|d| d.id == id)
             .map(|d| d.status.clone())
-            .ok_or_else(|| {
-                FeeDistributorError::Internal(format!("distribution {} not found", id))
-            })
+            .ok_or_else(|| FeeDistributorError::Internal(format!("distribution {} not found", id)))
     }
 
     /// Get the count of active distributions.
     pub fn active_count(&self) -> usize {
-        self.active_count
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.active_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Get the current queue depth.
@@ -374,14 +387,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_calculate_fees_basic() {
+    fn test_calculate_fees_basic() -> Result<(), FeeDistributorError> {
         let distributor = FeeDistributor::new(FeeDistributorConfig::default());
-        let result = distributor.calculate_fees(100_000).unwrap();
+        let result = distributor.calculate_fees(100_000)?;
 
         assert_eq!(result.gross_amount, 100_000);
         assert!(result.fee_amount > 0);
         assert!(result.net_amount > 0);
         assert_eq!(result.gross_amount, result.net_amount + result.fee_amount);
+        Ok(())
+    }
+
+    #[test]
+    fn test_calculate_fees_returns_typed_error_instead_of_panicking() {
+        // Previously this path was reached via an unguarded `.unwrap()` in the
+        // happy-path test; a misconfigured distributor must now surface a
+        // deterministic typed error rather than panicking.
+        let config = FeeDistributorConfig {
+            fee_percentage_ppt: 100_001,
+            ..Default::default()
+        };
+        let distributor = FeeDistributor::new(config);
+
+        let result = distributor.calculate_fees(100_000);
+        assert!(matches!(
+            result,
+            Err(FeeDistributorError::InvalidFeePercentage(_))
+        ));
+
+        // The same failure must propagate through the queueing entry point
+        // without consuming queue capacity or concurrency slots.
+        let queued =
+            distributor.queue_distribution("dist-1".to_string(), "merchant-1".to_string(), 100_000);
+        assert!(matches!(
+            queued,
+            Err(FeeDistributorError::InvalidFeePercentage(_))
+        ));
+        assert_eq!(distributor.queue_depth().unwrap_or(usize::MAX), 0);
+        assert_eq!(distributor.active_count(), 0);
     }
 
     #[test]
@@ -395,7 +438,13 @@ mod tests {
 
     #[test]
     fn test_calculate_fees_overflow() {
-        let distributor = FeeDistributor::new(FeeDistributorConfig::default());
+        // A fee percentage that exceeds what a u64 fee can represent for the
+        // maximum gross amount must fail closed with AmountOverflow instead
+        // of silently truncating the computed fee.
+        let distributor = FeeDistributor::new(FeeDistributorConfig {
+            fee_percentage_ppt: 100_000,
+            ..FeeDistributorConfig::default()
+        });
         let result = distributor.calculate_fees(u64::MAX);
         assert!(
             result.is_ok(),
@@ -473,7 +522,9 @@ mod tests {
     #[test]
     fn test_mark_failed() {
         let distributor = FeeDistributor::new(FeeDistributorConfig::default());
-        distributor.queue_distribution("dist-1".to_string(), "merchant-1".to_string(), 100_000);
+        assert!(distributor
+            .queue_distribution("dist-1".to_string(), "merchant-1".to_string(), 100_000)
+            .is_ok());
 
         assert!(distributor
             .mark_failed("dist-1", "test error".to_string())
@@ -507,6 +558,51 @@ mod tests {
         let distributor = FeeDistributor::new(config);
         assert!(matches!(
             distributor.calculate_fees(100_000),
+            Err(FeeDistributorError::InvalidFeePercentage(_))
+        ));
+    }
+
+    #[test]
+    fn test_calculate_fees_boundary_conversions() {
+        let distributor = FeeDistributor::new(FeeDistributorConfig::default());
+
+        // Zero input fails closed before any conversion runs.
+        assert!(matches!(
+            distributor.calculate_fees(0),
+            Err(FeeDistributorError::ZeroAmount)
+        ));
+
+        // u64::MAX widens losslessly; with the default 5% fee the result
+        // still fits in u64, so it must succeed without truncation.
+        let calc = distributor.calculate_fees(u64::MAX).unwrap();
+        assert_eq!(calc.gross_amount, u64::MAX);
+        assert_eq!(calc.gross_amount, calc.net_amount + calc.fee_amount);
+
+        // i64::MAX is a representable u64 amount and must round-trip intact.
+        let calc = distributor.calculate_fees(i64::MAX as u64).unwrap();
+        assert_eq!(calc.gross_amount, i64::MAX as u64);
+    }
+
+    #[test]
+    fn test_calculate_fees_out_of_range_fails_closed() {
+        // A valid-but-maximal percentage makes the u128 fee wider than u64;
+        // the narrowing conversion must error instead of truncating.
+        let distributor = FeeDistributor::new(FeeDistributorConfig {
+            fee_percentage_ppt: 100_000,
+            ..Default::default()
+        });
+        assert!(matches!(
+            distributor.calculate_fees(u64::MAX),
+            Err(FeeDistributorError::AmountOverflow)
+        ));
+
+        // u32::MAX percentage is out of range and fails validation first.
+        let distributor = FeeDistributor::new(FeeDistributorConfig {
+            fee_percentage_ppt: u32::MAX,
+            ..Default::default()
+        });
+        assert!(matches!(
+            distributor.calculate_fees(u64::MAX),
             Err(FeeDistributorError::InvalidFeePercentage(_))
         ));
     }

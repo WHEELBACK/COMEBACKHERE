@@ -1,4 +1,5 @@
 use comebackhere_backend::build_router;
+use tower::ServiceExt;
 
 #[tokio::test]
 async fn test_readiness_probe_returns_ok() {
