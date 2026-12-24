@@ -43,16 +43,17 @@ pub async fn merchant_dashboard() -> impl IntoResponse {
 pub async fn merchant_invoices() -> impl IntoResponse {
     // Issue #866: Return response compatible with migration guidance
     // Include deprecation notice with migration path
+    use axum::http::HeaderValue;
+
     let mut headers = HeaderMap::new();
-    headers.insert(
-        "Deprecation",
-        "true".parse().unwrap(),
-    );
+
+    // Both values are ASCII string literals with no control characters, so
+    // `HeaderValue::from_static` is infallible and no `.unwrap()` is needed.
+    headers.insert("Deprecation", HeaderValue::from_static("true"));
     headers.insert(
         "Sunset",
-        "Sun, 31 Dec 2025 23:59:59 GMT".parse().unwrap(),
+        HeaderValue::from_static("Sun, 31 Dec 2025 23:59:59 GMT"),
     );
-
     let response = DeprecationWarning {
         deprecation_notice: "This endpoint is deprecated. Please migrate to POST /v1/invoices".to_string(),
         migrate_to: "/v1/invoices".to_string(),
@@ -122,4 +123,64 @@ pub async fn admin_unpause_contract() -> impl IntoResponse {
 
 pub async fn admin_settlement_report() -> impl IntoResponse {
     Json(serde_json::json!({ "message": "Settlement report" }))
+}
+
+// ─── Tests ───────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::to_bytes,
+        http::{Request, StatusCode},
+        routing::get,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    /// Normal path: `merchant_invoices` returns 200 and both deprecation headers
+    /// without panicking.
+    #[tokio::test]
+    async fn test_merchant_invoices_includes_deprecation_headers() {
+        let app = Router::new().route("/invoices", get(merchant_invoices));
+        let req = Request::builder()
+            .uri("/invoices")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("Deprecation").map(|v| v.as_bytes()),
+            Some(b"true".as_ref()),
+            "Deprecation header must be 'true'"
+        );
+        assert!(
+            resp.headers().get("Sunset").is_some(),
+            "Sunset header must be present"
+        );
+    }
+
+    /// Failure-branch guard: `merchant_invoices` body must be valid JSON even
+    /// without any special request state, confirming no panic can occur in the
+    /// previously-unwrapped header parse path.
+    #[tokio::test]
+    async fn test_merchant_invoices_body_is_valid_json() {
+        let app = Router::new().route("/invoices", get(merchant_invoices));
+        let req = Request::builder()
+            .uri("/invoices")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+            .expect("response body must be valid JSON");
+        assert!(
+            parsed.get("deprecation_notice").is_some(),
+            "body must contain deprecation_notice"
+        );
+        assert!(
+            parsed.get("migrate_to").is_some(),
+            "body must contain migrate_to"
+        );
+    }
 }

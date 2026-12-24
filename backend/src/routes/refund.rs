@@ -26,6 +26,8 @@ use axum::{
     Json,
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
 use crate::extractors::ValidatedBody;
 use crate::idempotency::IdempotencyStore;
 use crate::types::{ErrorResponse, RefundRequest};
@@ -56,9 +58,10 @@ fn validate_stellar_pubkey(key: &str) -> Result<(), String> {
 
     // Check if it contains only valid base32 characters (A-Z, 2-7)
     // Skip the 'G' prefix and check remaining 55 characters
-    let is_valid_base32 = key.chars().skip(1).all(|c| {
-        matches!(c, 'A'..='Z' | '2'..='7')
-    });
+    let is_valid_base32 = key
+        .chars()
+        .skip(1)
+        .all(|c| matches!(c, 'A'..='Z' | '2'..='7'));
 
     if !is_valid_base32 {
         return Err("Invalid Stellar public key format".to_string());
@@ -90,17 +93,16 @@ fn validate_signed_xdr(xdr: &str) -> Result<(), String> {
 
     // Verify the string contains only valid base64 characters + padding
     // Valid base64: A-Z, a-z, 0-9, +, /, and = for padding
-    let is_valid_base64_chars = trimmed.chars().all(|c| {
-        matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' | '=')
-    });
+    let is_valid_base64_chars = trimmed
+        .chars()
+        .all(|c| matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' | '='));
 
     if !is_valid_base64_chars {
         return Err("Invalid signed XDR format".to_string());
     }
 
-    // Attempt to decode to verify it's valid base64
-    // Use decode_config with lenient padding to accept valid XDR
-    if let Err(_) = base64::decode(trimmed) {
+    // Attempt to decode to verify it's valid base64.
+    if BASE64.decode(trimmed).is_err() {
         return Err("Invalid signed XDR format".to_string());
     }
 
@@ -150,7 +152,7 @@ pub async fn refund_invoice(
 
     // ── Input Validation (fail-fast) ──────────────────────────────────────
     // Issue #3: Stricter input validation for the payer field
-    if let Err(_) = validate_stellar_pubkey(&body.payer) {
+    if validate_stellar_pubkey(&body.payer).is_err() {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!(ErrorResponse {
@@ -162,7 +164,7 @@ pub async fn refund_invoice(
     }
 
     // Issue #3: Validate signed XDR format (must be base64, reasonable size)
-    if let Err(_) = validate_signed_xdr(&body.signed_xdr) {
+    if validate_signed_xdr(&body.signed_xdr).is_err() {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!(ErrorResponse {
@@ -224,7 +226,7 @@ pub async fn refund_invoice(
         Ok(resp) => (StatusCode::OK, serde_json::json!(resp)),
         Err(e) => {
             let error_msg = e.to_string();
-            
+
             // Categorize errors without leaking details
             if error_msg.contains("NOT_PAID") {
                 (
@@ -263,10 +265,13 @@ pub async fn refund_invoice(
     };
 
     // ── Cache the result ─────────────────────────────────────────────────────
-    if let Some((store_key, payload_hash, payload_json)) = cached_response {
-        state
-            .idempotency
-            .insert(store_key, status.as_u16(), response_body.clone(), payload_hash);
+    if let Some((store_key, payload_hash, _payload_json)) = cached_response {
+        state.idempotency.insert(
+            store_key,
+            status.as_u16(),
+            response_body.clone(),
+            payload_hash,
+        );
     }
 
     (status, Json(response_body)).into_response()
@@ -275,7 +280,6 @@ pub async fn refund_invoice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::idempotency::IdempotencyStore;
     use crate::routes::invoices::get_invoice;
     use crate::routes::pay::pay_invoice;
     use crate::soroban::SorobanClient;
@@ -285,7 +289,6 @@ mod tests {
     };
     use axum_test::TestServer;
     use std::sync::Arc;
-    use std::time::Duration;
 
     fn make_app() -> Router {
         let state = AppState::new(
@@ -335,8 +338,8 @@ mod tests {
         let resp = server
             .post("/invoices/1/refund")
             .json(&serde_json::json!({
-                "payer": "GPAYER0000000000000000000000000000000000000000000000000000",
-                "signed_xdr": "AAAA=="
+                "payer": "GPAYER22222222222222222222222222222222222222222222222222",
+                "signed_xdr": "AAAA"
             }))
             .await;
         assert!(
@@ -353,14 +356,17 @@ mod tests {
     async fn test_same_idempotency_key_returns_cached_response() {
         let server = TestServer::new(make_app()).unwrap();
         let payload = serde_json::json!({
-            "payer": "GPAYER0000000000000000000000000000000000000000000000000000",
-            "signed_xdr": "AAAA=="
+            "payer": "GPAYER22222222222222222222222222222222222222222222222222",
+            "signed_xdr": "AAAA"
         });
 
         // First request — hits the RPC (will fail with 5xx/404 since RPC is unreachable).
         let resp1 = server
             .post("/invoices/1/refund")
-            .add_header("Idempotency-Key".parse().unwrap(), "test-key-abc".parse().unwrap())
+            .add_header(
+                "Idempotency-Key".parse().unwrap(),
+                "test-key-abc".parse().unwrap(),
+            )
             .json(&payload)
             .await;
 
@@ -371,14 +377,23 @@ mod tests {
         // status and body as the first without hitting the RPC again.
         let resp2 = server
             .post("/invoices/1/refund")
-            .add_header("Idempotency-Key".parse().unwrap(), "test-key-abc".parse().unwrap())
+            .add_header(
+                "Idempotency-Key".parse().unwrap(),
+                "test-key-abc".parse().unwrap(),
+            )
             .json(&payload)
             .await;
 
-        assert_eq!(resp2.status_code(), status1,
-            "Second request with same idempotency key must return same status");
-        assert_eq!(resp2.text(), body1,
-            "Second request with same idempotency key must return same body");
+        assert_eq!(
+            resp2.status_code(),
+            status1,
+            "Second request with same idempotency key must return same status"
+        );
+        assert_eq!(
+            resp2.text(),
+            body1,
+            "Second request with same idempotency key must return same body"
+        );
     }
 
     /// A different `Idempotency-Key` on the same invoice is treated as a new request.
@@ -386,20 +401,26 @@ mod tests {
     async fn test_different_idempotency_key_is_independent() {
         let server = TestServer::new(make_app()).unwrap();
         let payload = serde_json::json!({
-            "payer": "GPAYER0000000000000000000000000000000000000000000000000000",
-            "signed_xdr": "AAAA=="
+            "payer": "GPAYER22222222222222222222222222222222222222222222222222",
+            "signed_xdr": "AAAA"
         });
 
         server
             .post("/invoices/1/refund")
-            .add_header("Idempotency-Key".parse().unwrap(), "key-one".parse().unwrap())
+            .add_header(
+                "Idempotency-Key".parse().unwrap(),
+                "key-one".parse().unwrap(),
+            )
             .json(&payload)
             .await;
 
         // Different key — should not be served from cache (no panic, just a fresh call).
         let resp = server
             .post("/invoices/1/refund")
-            .add_header("Idempotency-Key".parse().unwrap(), "key-two".parse().unwrap())
+            .add_header(
+                "Idempotency-Key".parse().unwrap(),
+                "key-two".parse().unwrap(),
+            )
             .json(&payload)
             .await;
 

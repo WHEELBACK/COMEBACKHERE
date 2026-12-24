@@ -592,6 +592,8 @@ export async function pollOnce(
 
 let stopped = false
 let activeTimer: ReturnType<typeof setTimeout> | null = null
+let timerGeneration = 0
+let isPolling = false
 
 /**
  * Stops the indexer poll loop.  Safe to call multiple times.
@@ -604,6 +606,9 @@ export function stopIndexer(): void {
     clearTimeout(activeTimer)
     activeTimer = null
   }
+  // Bump the generation so any in-flight or queued timer callback is treated
+  // as stale and aborts instead of rescheduling a new loop.
+  timerGeneration++
   // Gracefully close the Redis connection on shutdown.
   if (redisClient) {
     redisClient.quit().catch(() => {/* ignore quit errors during shutdown */})
@@ -653,18 +658,33 @@ export async function startIndexer(options?: {
   logger.info({ contractId, cursor: initialCursor, pollIntervalMs }, "Invoice indexer starting")
 
   const loop = async () => {
-    if (stopped) return
+    // Guard against overlapping polls and stale callbacks from a previous
+    // generation (e.g. after stopIndexer or a re-start).
+    if (stopped || isPolling) return
+    const gen = timerGeneration
+    isPolling = true
     try {
       await pollOnce(rpc, contractId!, database)
     } catch (err) {
       const handler = options?.onError ?? ((e) => logger.error({ errorName: e instanceof Error ? e.name : "UnknownError" }, "Invoice indexer poll failed"))
       handler(err)
+    } finally {
+      isPolling = false
     }
-    if (!stopped) {
-      activeTimer = setTimeout(loop, pollIntervalMs)
-    }
+    // If a newer start/stop reset the generation, this callback is stale:
+    // do not schedule another loop.
+    if (gen !== timerGeneration || stopped) return
+    activeTimer = setTimeout(loop, pollIntervalMs)
   }
 
+  // Clear any timer from a previous run to prevent overlapping loops, then
+  // start a fresh generation so stale callbacks are ignored.
+  if (activeTimer !== null) {
+    clearTimeout(activeTimer)
+    activeTimer = null
+  }
+  timerGeneration++
+  isPolling = false
   // Reset stopped flag in case startIndexer is called again after stopIndexer
   stopped = false
   loop()

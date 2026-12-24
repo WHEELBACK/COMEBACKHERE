@@ -5,6 +5,8 @@ use axum::{
     Json,
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
 use crate::extractors::ValidatedBody;
 use crate::idempotency::IdempotencyStore;
 use crate::types::{ErrorResponse, PayRequest};
@@ -144,7 +146,10 @@ pub async fn pay_invoice(
     }
 
     // ── Process the payment ──────────────────────────────────────────────────
-    let result = state.client.pay_invoice(id, &body.payer, &body.signed_xdr).await;
+    let result = state
+        .client
+        .pay_invoice(id, &body.payer, &body.signed_xdr)
+        .await;
 
     let (status, response_body) = match result {
         Ok(resp) => (StatusCode::OK, serde_json::json!(resp)),
@@ -175,7 +180,12 @@ pub async fn pay_invoice(
     if let Some(ref key) = idem_key {
         let store_key = IdempotencyStore::make_key("pay", id, key);
         let payload_hash = IdempotencyStore::hash_payload(&body_json_obj);
-        state.idempotency.insert(store_key, status.as_u16(), response_body.clone(), payload_hash);
+        state.idempotency.insert(
+            store_key,
+            status.as_u16(),
+            response_body.clone(),
+            payload_hash,
+        );
     }
 
     (status, Json(response_body)).into_response()
