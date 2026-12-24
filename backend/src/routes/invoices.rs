@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::extractors::ValidatedBody;
-use crate::AppState;
-use crate::types::{CreateInvoiceRequest, ErrorResponse};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
+use crate::extractors::ValidatedBody;
+use crate::types::{CreateInvoiceRequest, ErrorResponse};
+use crate::AppState;
 
 /// Validate that the input is a valid Stellar public key (G-prefixed, 56 chars, base32).
 ///
@@ -29,14 +30,16 @@ fn validate_stellar_pubkey(key: &str) -> Result<(), String> {
     if !key.starts_with('G') || key.len() != 56 {
         return Err("Invalid Stellar public key format".to_string());
     }
-    
+
     // Check if it contains only valid base32 characters
-    if !key.chars().skip(1).all(|c| {
-        matches!(c, 'A'..='Z' | '2'..='7')
-    }) {
+    if !key
+        .chars()
+        .skip(1)
+        .all(|c| matches!(c, 'A'..='Z' | '2'..='7'))
+    {
         return Err("Invalid Stellar public key characters".to_string());
     }
-    
+
     Ok(())
 }
 
@@ -57,17 +60,18 @@ fn validate_signed_xdr(xdr: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("Signed XDR must not be empty".to_string());
     }
-    
-    // XDR should be base64 encoded; validate it can be decoded
-    if let Err(_) = base64::decode(trimmed) {
-        return Err("Signed XDR must be valid base64".to_string());
-    }
-    
-    // Check reasonable size bounds (XDR envelopes are typically < 10KB)
+
+    // Reject oversized payloads before decoding so the size bound is the
+    // first, fail-closed check an attacker-controlled input hits.
     if trimmed.len() > 20_000 {
         return Err("Signed XDR exceeds maximum size".to_string());
     }
-    
+
+    // XDR is base64 encoded; validate it decodes cleanly.
+    if BASE64.decode(trimmed).is_err() {
+        return Err("Signed XDR must be valid base64".to_string());
+    }
+
     Ok(())
 }
 
@@ -85,7 +89,6 @@ fn is_compliance_failure(msg: &str) -> bool {
         || msg.contains("SANCTION")
         || msg.contains("MALFORMED")
         || msg.contains("UNAVAILABLE")
-
 }
 
 /// Lifecycle events emitted for invoices. Merchants subscribe to these via
@@ -204,9 +207,7 @@ impl MerchantWebhookStore {
 
 /// Validate a merchant webhook configuration, returning an error message on
 /// the first problem found.
-fn validate_merchant_webhook(
-    req: &UpdateMerchantWebhookRequest,
-) -> Result<(), String> {
+fn validate_merchant_webhook(req: &UpdateMerchantWebhookRequest) -> Result<(), String> {
     let url = req.callback_url.trim();
     if url.is_empty() {
         return Err("callback_url must not be empty".to_string());
@@ -226,7 +227,6 @@ fn validate_merchant_webhook(
         }
     }
     Ok(())
-
 }
 
 /// `POST /invoices` - create an invoice from a merchant-signed XDR.
@@ -395,7 +395,8 @@ pub async fn create_invoice(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
-                    error: "Failed to create invoice. Please contact support if this persists.".to_string(),
+                    error: "Failed to create invoice. Please contact support if this persists."
+                        .to_string(),
                     code: Some(500),
                 }),
             )
@@ -428,10 +429,7 @@ pub async fn create_invoice(
     ),
     tag = "invoices"
 )]
-pub async fn get_invoice(
-    State(state): State<AppState>,
-    Path(id): Path<u64>,
-) -> impl IntoResponse {
+pub async fn get_invoice(State(state): State<AppState>, Path(id): Path<u64>) -> impl IntoResponse {
     match state.client.get_invoice(id).await {
         Ok(invoice) => {
             // Issue #870: Verify requesting merchant is authorized to view this invoice
@@ -448,15 +446,18 @@ pub async fn get_invoice(
             } else {
                 // Invoice data is malformed; reject to prevent leakage
                 tracing::warn!(invoice_id = id, "retrieved invoice missing merchant field");
-                (
+                return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse {
                         error: "Invoice data is malformed".to_string(),
                         code: Some(500),
                     }),
                 )
-                    .into_response()
+                    .into_response();
             }
+
+            tracing::debug!(invoice_id = id, merchant = merchant, "retrieved invoice");
+            (StatusCode::OK, Json(serde_json::json!(invoice))).into_response()
         }
         Err(e) if e.to_string().contains("NOT_FOUND") => (
             StatusCode::NOT_FOUND,
@@ -472,7 +473,8 @@ pub async fn get_invoice(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
-                    error: "Failed to retrieve invoice. Please contact support if this persists.".to_string(),
+                    error: "Failed to retrieve invoice. Please contact support if this persists."
+                        .to_string(),
                     code: Some(500),
                 }),
             )

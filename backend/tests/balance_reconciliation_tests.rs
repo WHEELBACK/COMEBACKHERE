@@ -11,8 +11,9 @@ use std::thread;
 #[test]
 fn test_sql_injection_protection_merchant_id() {
     // Attempt SQL injection
-    assert!(BalanceReconciliation::validate_merchant_id("merchant'; DROP TABLE merchants; --")
-        .is_err());
+    assert!(
+        BalanceReconciliation::validate_merchant_id("merchant'; DROP TABLE merchants; --").is_err()
+    );
     assert!(BalanceReconciliation::validate_merchant_id("merchant\" OR \"1\"=\"1").is_err());
     assert!(BalanceReconciliation::validate_merchant_id("merchant\x00test").is_err());
 }
@@ -35,10 +36,13 @@ fn test_command_injection_protection() {
 #[test]
 fn test_xss_protection_in_ids() {
     // Attempt XSS patterns (these should be rejected due to character restrictions)
-    assert!(BalanceReconciliation::validate_merchant_id("merchant<script>alert(1)</script>")
-        .is_err());
-    assert!(BalanceReconciliation::validate_invoice_id("invoice&lt;img src=x onerror=alert(1)&gt;")
-        .is_err());
+    assert!(
+        BalanceReconciliation::validate_merchant_id("merchant<script>alert(1)</script>").is_err()
+    );
+    assert!(BalanceReconciliation::validate_invoice_id(
+        "invoice&lt;img src=x onerror=alert(1)&gt;"
+    )
+    .is_err());
 }
 
 #[test]
@@ -52,7 +56,9 @@ fn test_authorization_hardening() {
     assert!(reconciliation.verify_authorization("short").is_err());
 
     // Valid authorization
-    assert!(reconciliation.verify_authorization("valid-api-key-1234567890").is_ok());
+    assert!(reconciliation
+        .verify_authorization("valid-api-key-1234567890")
+        .is_ok());
 }
 
 #[test]
@@ -594,5 +600,32 @@ fn test_extreme_balance_values() {
     );
 
     let report = reconciliation.get_report(&report_id).unwrap();
-    assert_eq!(report.discrepancy_count, 1);
+    assert_eq!(report.discrepancies.last().unwrap().difference, i64::MAX);
+
+    // Negative extreme difference is representable as well.
+    assert!(reconciliation
+        .add_discrepancy(
+            &report_id,
+            "invoice-2".to_string(),
+            "merchant-1".to_string(),
+            0,
+            i64::MAX as u64,
+        )
+        .is_ok());
+
+    // Out-of-range difference (u64::MAX vs 0) must fail closed instead of
+    // truncating into the i64 difference field.
+    assert!(matches!(
+        reconciliation.add_discrepancy(
+            &report_id,
+            "invoice-3".to_string(),
+            "merchant-1".to_string(),
+            u64::MAX,
+            0,
+        ),
+        Err(ReconciliationError::AmountOverflow(_))
+    ));
+
+    let report = reconciliation.get_report(&report_id).unwrap();
+    assert_eq!(report.discrepancy_count, 2);
 }
