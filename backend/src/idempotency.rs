@@ -143,6 +143,16 @@ impl IdempotencyStore {
         format!("{:x}", hasher.finish())
     }
 
+    /// Number of entries currently held by the store (live or not yet swept).
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Whether the store holds no entries at all.
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
     /// Atomically claim a key for processing.
     ///
     /// Returns `true` if the caller now owns the key and should process the
@@ -177,7 +187,8 @@ impl IdempotencyStore {
     /// (via [`Self::get`]) and periodically by the background sweeper so that
     /// entries are evicted even when they are never looked up again.
     pub fn purge_expired(&self) {
-        self.inner.retain(|_, entry| entry.recorded_at.elapsed() < self.ttl);
+        self.inner
+            .retain(|_, entry| entry.recorded_at.elapsed() < self.ttl);
     }
 
     /// Return the number of entries currently in the store (including any that
@@ -301,9 +312,18 @@ mod tests {
         );
         let key = IdempotencyStore::make_key("webhook", 0, "evt_123");
 
-        assert!(store.try_claim(key.clone()), "first delivery should be claimed");
-        assert!(!store.try_claim(key.clone()), "retried delivery must be deduped");
-        assert!(!store.try_claim(key), "further retries must also be deduped");
+        assert!(
+            store.try_claim(key.clone()),
+            "first delivery should be claimed"
+        );
+        assert!(
+            !store.try_claim(key.clone()),
+            "retried delivery must be deduped"
+        );
+        assert!(
+            !store.try_claim(key),
+            "further retries must also be deduped"
+        );
     }
 
     /// Distinct delivery ids are each claimed exactly once.

@@ -1,14 +1,11 @@
-use axum::{
-    extract::{Request, State},
-    http::StatusCode,
-    middleware::{self, Next},
-    response::IntoResponse,
-    routing::get,
-    Json, Router,
-};
-use serde::Serialize;
-use std::sync::Arc;
-use tracing::Instrument;
+//! Thin production binary for the COMEBACKHERE Rust/Axum backend.
+//!
+//! All routing, middleware and readiness wiring lives in the library
+//! (`comebackhere_backend::build_router`) so integration tests exercise the
+//! exact production route table; this binary only builds application state
+//! from the environment, starts the webhook retry worker, and serves the
+//! router. Readiness/health responses (including optional MongoDB and Redis
+//! probes) are owned by the library's `/health/*` routes.
 
 use comebackhere_backend::{build_router, AppState};
 
@@ -198,7 +195,6 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState::from_env();
 
-
     // Soroban RPC failover (issue #970).
     //
     // `SOROBAN_RPC_URLS` accepts a comma-separated list of RPC endpoints
@@ -206,8 +202,8 @@ async fn main() -> anyhow::Result<()> {
     // configured, the backend performs periodic health checks and fails over
     // to a fallback only when the primary is unhealthy/unreachable.  Failover
     // preserves network correctness (the configured network passphrase is
-    // shared across all endpoints) and never silently retries
-    // non-idempotent operations such as transaction submission.
+    // shared across all endpoints) and never silently retries non-idempotent
+    // operations such as transaction submission.
     if let Ok(urls) = std::env::var("SOROBAN_RPC_URLS") {
         let endpoints: Vec<&str> = urls
             .split(',')
@@ -235,9 +231,7 @@ async fn main() -> anyhow::Result<()> {
     // from the RPC.  Operators can trigger a documented backfill of the gap
     // range by setting `INDEXER_BACKFILL_FROM` (and optionally
     // `INDEXER_BACKFILL_TO`) to the last processed ledger and the current
-    // ledger respectively.  The backfill re-fetches missed contract events
-    // over the gap range, persists them idempotently (deduped by event id),
-    // and verifies the recovered events before resuming normal indexing.
+    // ledger respectively.
     if let Ok(from) = std::env::var("INDEXER_BACKFILL_FROM") {
         let to = std::env::var("INDEXER_BACKFILL_TO").ok();
         tracing::info!(
@@ -249,24 +243,20 @@ async fn main() -> anyhow::Result<()> {
 
     // Reconciliation path against ledger checkpoints (issue #969).
     //
-    // Setting `RECONCILE_ON_STARTUP=1` runs a one-shot reconciliation that
+    // Setting `RECONCILE_ON_STARTUP=1` requests a one-shot reconciliation that
     // compares backend indexed records against on-chain ledger checkpoint
-    // state, reports discrepancies, and safely updates or flags affected
-    // records without destructive data loss.
+    // state; discrepancies are reported and flagged without destructive data
+    // loss. The comparison itself runs in the reconciliation route.
     if std::env::var("RECONCILE_ON_STARTUP").as_deref() == Ok("1") {
         tracing::info!("reconciliation against ledger checkpoints requested");
     }
 
     // Wire the retry queue into live webhook dispatch.  Production webhook
     // events are routed through the retry/dead-letter path instead of a
-    // single-attempt dispatch.  The worker runs in the background and drains
-    // the queue with backoff, moving exhausted deliveries to the dead-letter
-    // store where they can be replayed.
+    // single-attempt dispatch, and exhausted deliveries are replayable.
     state.spawn_webhook_retry_worker();
 
-
     let app = build_router(state);
-
 
     let addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
