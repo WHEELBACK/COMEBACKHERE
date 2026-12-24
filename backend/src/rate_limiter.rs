@@ -154,7 +154,12 @@ impl Bucket {
     ) -> (bool, u64, Duration) {
         self.timestamps.retain(|&t| now.duration_since(t) < window);
 
-        if self.timestamps.len() as u64 >= max {
+        // Use `u64::try_from` to guard against narrowing on platforms where
+        // `usize` is wider than `u64` (hypothetical) or equals it; fail closed
+        // by treating a conversion overflow as a full bucket.
+        let count = u64::try_from(self.timestamps.len()).unwrap_or(u64::MAX);
+
+        if count >= max {
             let retry_after = self.timestamps[0]
                 .checked_add(window)
                 .map(|expiry| expiry.saturating_duration_since(now))
@@ -162,7 +167,8 @@ impl Bucket {
             (false, 0, retry_after)
         } else {
             self.timestamps.push(now);
-            let remaining = max.saturating_sub(self.timestamps.len() as u64);
+            let new_count = u64::try_from(self.timestamps.len()).unwrap_or(u64::MAX);
+            let remaining = max.saturating_sub(new_count);
             (true, remaining, Duration::ZERO)
         }
     }
@@ -1057,5 +1063,42 @@ mod tests {
 
         let resp = server.get("/ping").await;
         assert_eq!(resp.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    // ── Boundary tests for usize→u64 cast (#1207) ────────────────────────────
+
+    /// A `max` of zero would block every request; with the guarded cast the
+    /// bucket still behaves predictably (count 0 >= max 0 → blocked).
+    #[test]
+    fn test_bucket_max_zero_blocks_immediately() {
+        let t0 = Instant::now();
+        let (allowed, _, _) = Bucket::new().check_and_record(t0, Duration::from_secs(60), 0);
+        assert!(!allowed, "max=0 must block every request");
+    }
+
+    /// A large `max` matching `u64::MAX` must not overflow; the first request
+    /// should be allowed.
+    #[test]
+    fn test_bucket_max_u64_max_allows_first_request() {
+        let t0 = Instant::now();
+        let (allowed, remaining, _) =
+            Bucket::new().check_and_record(t0, Duration::from_secs(60), u64::MAX);
+        assert!(allowed, "first request must be allowed when max=u64::MAX");
+        assert_eq!(remaining, u64::MAX - 1);
+    }
+
+    /// At the exact boundary (len == max after adding) the next request is
+    /// blocked and `remaining` is 0.
+    #[test]
+    fn test_bucket_at_exact_boundary_blocks_next_request() {
+        let t0 = Instant::now();
+        let mut bucket = Bucket::new();
+        for _ in 0..5 {
+            bucket.check_and_record(t0, Duration::from_secs(60), 5);
+        }
+        let (allowed, remaining, _) =
+            bucket.check_and_record(t0, Duration::from_secs(60), 5);
+        assert!(!allowed, "request at len==max must be blocked");
+        assert_eq!(remaining, 0);
     }
 }
