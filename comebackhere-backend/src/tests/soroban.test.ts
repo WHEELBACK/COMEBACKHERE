@@ -558,4 +558,80 @@ describe("submitContractCall", () => {
       submitContractCall(client, CONTRACT_ID, "approve", [], SIGNER_SECRET, NETWORK),
     ).rejects.toThrow("RPC unavailable")
   })
+
+  // ---- Fake-timer timer-cleanup tests ---------------------------------------
+
+  function healthySubmitClient(getTransactionStatus: typeof SorobanRpc.Api.GetTransactionStatus.SUCCESS | typeof SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
+    const getTransaction = vi.fn().mockResolvedValue({
+      status: getTransactionStatus,
+      latestLedger: 1,
+      latestLedgerCloseTime: 0,
+      oldestLedger: 1,
+      oldestLedgerCloseTime: 0,
+    })
+    return {
+      getTransaction,
+      client: makeMockClient({
+        getAccount: vi.fn().mockResolvedValue(signerFakeAccount),
+        simulateTransaction: vi.fn().mockResolvedValue(PARSED_SIM_SUCCESS),
+        sendTransaction: vi.fn().mockResolvedValue({ status: "PENDING", hash: "hash-1" }),
+        getTransaction,
+      }),
+    }
+  }
+
+  it("confirms on SUCCESS with fake timers and leaves no timer pending", async () => {
+    vi.useFakeTimers()
+    try {
+      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout")
+      setTimeoutSpy.mockClear()
+
+      const { client, getTransaction } = healthySubmitClient(
+        SorobanRpc.Api.GetTransactionStatus.SUCCESS,
+      )
+
+      const promise = submitContractCall(
+        client, CONTRACT_ID, "approve", [], SIGNER_SECRET, NETWORK,
+      )
+      await vi.runAllTimersAsync()
+      await expect(promise).resolves.toBe("hash-1")
+      expect(getTransaction).toHaveBeenCalledTimes(1)
+      // Exactly one sleep timer was created and fully drained (zero pending).
+      expect(setTimeoutSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("returns 504 after 10 NOT_FOUND polls with fake timers and no timer pending", async () => {
+    vi.useFakeTimers()
+    try {
+      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout")
+      setTimeoutSpy.mockClear()
+
+      const { client, getTransaction } = healthySubmitClient(
+        SorobanRpc.Api.GetTransactionStatus.NOT_FOUND,
+      )
+
+      const promise = submitContractCall(
+        client, CONTRACT_ID, "approve", [], SIGNER_SECRET, NETWORK,
+      )
+      // Attach the rejection handler up front so the 504 is never unhandled.
+      let caught: unknown = null
+      promise.catch((e) => { caught = e })
+
+      await vi.runAllTimersAsync()
+      await Promise.resolve()
+
+      expect(caught).toMatchObject({
+        message: expect.stringMatching(/timeout/i),
+        status: 504,
+      })
+      expect(getTransaction).toHaveBeenCalledTimes(10)
+      // Ten sleeps created and fully drained (zero pending).
+      expect(setTimeoutSpy).toHaveBeenCalledTimes(10)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

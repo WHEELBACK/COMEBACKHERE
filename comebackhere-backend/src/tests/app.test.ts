@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import request from "supertest"
-import { createApp, JSON_BODY_LIMIT } from "../app.js"
+import { createApp, JSON_BODY_LIMIT, READINESS_TIMEOUT_MS, withReadinessTimeout } from "../app.js"
 import { connectMongo } from "../db/mongo.js"
 import { pingIndexerRedis } from "../indexer.js"
 import { buildSorobanClient } from "../lib/soroban.js"
@@ -296,6 +296,48 @@ describe("createApp", () => {
 
       expect(res.status).toBe(503)
       expect(res.body.dependencies.sorobanRpc).toBe("unavailable")
+    })
+  })
+
+  describe("withReadinessTimeout timer cleanup", () => {
+    it("clears its timer when the probe resolves before the timeout", async () => {
+      vi.useFakeTimers()
+      try {
+        const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout")
+        const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout")
+        setTimeoutSpy.mockClear()
+        clearTimeoutSpy.mockClear()
+
+        const result = await withReadinessTimeout(async () => true)
+
+        expect(result).toBe(true)
+        // One timer created, one cleared: zero pending handles.
+        expect(setTimeoutSpy).toHaveBeenCalledTimes(1)
+        expect(clearTimeoutSpy).toHaveBeenCalledTimes(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it("clears its timer and resolves false when the probe hangs past the timeout", async () => {
+      vi.useFakeTimers()
+      try {
+        const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout")
+        const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout")
+        setTimeoutSpy.mockClear()
+        clearTimeoutSpy.mockClear()
+
+        const promise = withReadinessTimeout(() => new Promise(() => {}))
+        vi.advanceTimersByTime(READINESS_TIMEOUT_MS)
+        const result = await promise
+
+        expect(result).toBe(false)
+        // One timer created, one cleared: zero pending handles.
+        expect(setTimeoutSpy).toHaveBeenCalledTimes(1)
+        expect(clearTimeoutSpy).toHaveBeenCalledTimes(1)
+      } finally {
+        vi.useRealTimers()
+      }
     })
   })
 })

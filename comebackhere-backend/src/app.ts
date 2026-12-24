@@ -35,6 +35,35 @@ import { captureRawBody, verifyWebhookSignature, deduplicateWebhookDelivery, InM
 /** Maximum accepted JSON body size; larger requests get a 413 envelope. */
 export const JSON_BODY_LIMIT = "100kb"
 
+/** Readiness probe timeout in milliseconds. */
+export const READINESS_TIMEOUT_MS = 1_500
+
+/**
+ * Race a readiness probe against a timeout, guaranteeing the timer handle is
+ * always cleared so no timer leaks when the probe settles early or the request
+ * completes before the timeout fires.
+ */
+export async function withReadinessTimeout(
+  probe: () => Promise<unknown>,
+  ms: number = READINESS_TIMEOUT_MS,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      probe().then(() => true, () => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), ms)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
+}
+
 // This is a JSON API, so by default nothing may be loaded, framed or executed.
 const apiHelmet = helmet({
   contentSecurityPolicy: {
@@ -132,20 +161,8 @@ export function createApp(options: CreateAppOptions = {}) {
   // ── Health ──────────────────────────────────────────────────────────────────
   app.get("/health", (_req, res) => res.json({ status: "ok" }))
   app.get("/health/ready", async (_req, res) => {
-    const check = async (probe: () => Promise<unknown>): Promise<boolean> => {
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        return await Promise.race([
-          probe().then(() => true, () => false),
-          new Promise<boolean>((resolve) => {
-            timer = setTimeout(() => resolve(false), 1_500)
-            timer.unref?.()
-          }),
-        ])
-      } finally {
-        if (timer) clearTimeout(timer)
-      }
-    }
+    const check = async (probe: () => Promise<unknown>): Promise<boolean> =>
+      withReadinessTimeout(probe)
 
     const rpcUrl = process.env.SOROBAN_RPC_URL
     const [mongo, redis, sorobanRpc] = await Promise.all([
