@@ -8,6 +8,7 @@
 use axum::{extract::State, response::IntoResponse, Json};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::convert::TryInto;
 
 use crate::AppState;
 
@@ -151,7 +152,36 @@ pub async fn run_reconciliation(State(state): State<AppState>) -> impl IntoRespo
         }
     };
 
-    let checked_records = invoices.len() as u32;
+    // Guard the integer narrowing cast: invoices.len() is usize; u32 on a 64-bit
+    // host can hold at most 4 294 967 295 entries.  Use TryInto so that a
+    // batch exceeding u32::MAX fails closed with a clear overflow error rather
+    // than silently truncating the count.
+    let checked_records: u32 = match invoices.len().try_into() {
+        Ok(n) => n,
+        Err(_) => {
+            tracing::error!(
+                "reconciliation batch length {} overflows u32; aborting to prevent \
+                 silent truncation of checked_records",
+                invoices.len()
+            );
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "Batch size exceeds maximum representable record count (u32::MAX)",
+                    "checkpoint_ledger": checkpoint_ledger,
+                    "checked_records": null,
+                    "discrepancy_count": 0,
+                    "discrepancies": [],
+                    "updated_records": 0,
+                    "flagged_records": 0,
+                    "in_sync": false,
+                    "started_at": start_time.to_rfc3339(),
+                    "completed_at": Utc::now().to_rfc3339(),
+                })),
+            )
+                .into_response();
+        }
+    };
 
     // Reconcile each invoice against the ledger state.
     // Use batching and streaming to minimize memory usage under load.
@@ -194,12 +224,41 @@ pub async fn run_reconciliation(State(state): State<AppState>) -> impl IntoRespo
     let in_sync = discrepancies.is_empty();
     let completed_time = Utc::now();
 
+    // Guard the second narrowing cast.  discrepancies.len() is bounded by
+    // invoices.len() which we already validated above, so this conversion
+    // should always succeed; we still use try_into() for defence-in-depth.
+    let discrepancy_count: u32 = match discrepancies.len().try_into() {
+        Ok(n) => n,
+        Err(_) => {
+            tracing::error!(
+                "discrepancy count {} overflows u32",
+                discrepancies.len()
+            );
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "Discrepancy count overflows u32",
+                    "checkpoint_ledger": checkpoint_ledger,
+                    "checked_records": checked_records,
+                    "discrepancy_count": null,
+                    "discrepancies": [],
+                    "updated_records": 0,
+                    "flagged_records": 0,
+                    "in_sync": false,
+                    "started_at": start_time.to_rfc3339(),
+                    "completed_at": Utc::now().to_rfc3339(),
+                })),
+            )
+                .into_response();
+        }
+    };
+
     let report = ReconciliationReport {
         started_at: start_time.to_rfc3339(),
         completed_at: completed_time.to_rfc3339(),
         checkpoint_ledger,
         checked_records,
-        discrepancy_count: discrepancies.len() as u32,
+        discrepancy_count,
         discrepancies,
         updated_records: updated_count,
         flagged_records: flagged_count,
@@ -390,5 +449,50 @@ mod tests {
         assert_eq!(report.flagged_records, 0);
         assert!(report.in_sync);
         assert!(report.discrepancies.is_empty());
+    }
+
+    // ── Boundary tests for integer-narrowing guards (issue #1212) ────────────
+
+    /// Zero: usize 0 must convert to u32 0 without error.
+    #[test]
+    fn checked_records_cast_zero_is_safe() {
+        let n: usize = 0;
+        let result: Result<u32, _> = n.try_into();
+        assert_eq!(result.unwrap(), 0u32);
+    }
+
+    /// u32::MAX: the largest value that fits must convert without error.
+    #[test]
+    fn checked_records_cast_u32_max_is_safe() {
+        let n: usize = u32::MAX as usize;
+        let result: Result<u32, _> = n.try_into();
+        assert_eq!(result.unwrap(), u32::MAX);
+    }
+
+    /// u32::MAX + 1: one beyond the target type must fail closed, not truncate.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn checked_records_cast_overflow_fails_closed() {
+        let n: usize = (u32::MAX as usize) + 1;
+        let result: Result<u32, _> = n.try_into();
+        assert!(
+            result.is_err(),
+            "usize value {} must not silently truncate to u32",
+            n
+        );
+    }
+
+    /// Confirm that the existing tests still pass when checked_records is zero
+    /// (placeholder fetch_all_invoices always returns an empty vec).
+    #[tokio::test]
+    async fn run_reconciliation_checked_records_is_u32_zero() {
+        let state = test_state();
+        let response = run_reconciliation(State(state)).await.into_response();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        // checked_records must be an integer 0, not null, confirming the
+        // try_into() happy path produces the right value.
+        assert_eq!(json["checked_records"], serde_json::json!(0u32));
+        assert_eq!(json["discrepancy_count"], serde_json::json!(0u32));
     }
 }
