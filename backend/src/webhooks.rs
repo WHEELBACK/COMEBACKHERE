@@ -25,7 +25,7 @@ pub const DEFAULT_BASE_DELAY: Duration = Duration::from_secs(2);
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Retry configuration for webhook delivery.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryConfig {
     /// Maximum number of delivery attempts before the event is dead-lettered.
     pub max_attempts: u32,
@@ -46,35 +46,67 @@ impl Default for RetryConfig {
 }
 
 impl RetryConfig {
-    /// Read the retry configuration from the environment.
+    /// Read the retry configuration from the environment, falling back to the
+    /// defaults when a value is unset or invalid.
+    ///
+    /// Invalid values are logged together with the typed
+    /// [`WebhookError`] produced by [`RetryConfig::try_from_env`] so
+    /// misconfiguration is observable without taking the process down.
+    pub fn from_env() -> Self {
+        Self::try_from_env().unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "invalid webhook retry configuration; using defaults");
+            Self::default()
+        })
+    }
+
+    /// Read the retry configuration from the environment, failing closed with
+    /// a typed [`WebhookError`] when a set variable is malformed or holds a
+    /// non-positive value.
     ///
     /// `WEBHOOK_RETRY_MAX_ATTEMPTS`, `WEBHOOK_RETRY_BASE_DELAY_MS` and
-    /// `WEBHOOK_TIMEOUT_MS` are honoured when set; otherwise the defaults
-    /// are used.
-    pub fn from_env() -> Self {
+    /// `WEBHOOK_TIMEOUT_MS` are honoured when set; unset variables keep the
+    /// documented defaults.
+    pub fn try_from_env() -> Result<Self, WebhookError> {
         let defaults = Self::default();
-        let max_attempts = std::env::var("WEBHOOK_RETRY_MAX_ATTEMPTS")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u32>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(defaults.max_attempts);
-        let base_delay = std::env::var("WEBHOOK_RETRY_BASE_DELAY_MS")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .filter(|delay| !delay.is_zero())
-            .unwrap_or(defaults.base_delay);
-        let request_timeout = std::env::var("WEBHOOK_TIMEOUT_MS")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .filter(|timeout| !timeout.is_zero())
-            .unwrap_or(defaults.request_timeout);
+        let max_attempts =
+            env_positive::<u32>("WEBHOOK_RETRY_MAX_ATTEMPTS", defaults.max_attempts)?;
+        let base_delay_ms = env_positive::<u64>(
+            "WEBHOOK_RETRY_BASE_DELAY_MS",
+            defaults.base_delay.as_millis() as u64,
+        )?;
+        let request_timeout_ms = env_positive::<u64>(
+            "WEBHOOK_TIMEOUT_MS",
+            defaults.request_timeout.as_millis() as u64,
+        )?;
 
-        Self {
+        Ok(Self {
             max_attempts,
-            base_delay,
-            request_timeout,
+            base_delay: Duration::from_millis(base_delay_ms),
+            request_timeout: Duration::from_millis(request_timeout_ms),
+        })
+    }
+}
+
+/// Read `key` from the environment and parse it as a strictly positive `T`.
+///
+/// Unset variables keep `default`; set but malformed or non-positive values
+/// return [`WebhookError::InvalidEnv`] so callers fail closed.
+fn env_positive<T>(key: &'static str, default: T) -> Result<T, WebhookError>
+where
+    T: std::str::FromStr + PartialOrd + Default,
+{
+    match std::env::var(key) {
+        Err(_) => Ok(default),
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            let parsed = trimmed.parse::<T>().map_err(|_| WebhookError::InvalidEnv {
+                key,
+                value: raw.clone(),
+            })?;
+            if parsed <= T::default() {
+                return Err(WebhookError::InvalidEnv { key, value: raw });
+            }
+            Ok(parsed)
         }
     }
 }
@@ -96,12 +128,7 @@ pub struct WebhookEvent {
 
 impl WebhookEvent {
     /// Build an event for an invoice lifecycle transition.
-    pub fn new(
-        event_type: &str,
-        invoice_id: u64,
-        merchant: &str,
-        data: serde_json::Value,
-    ) -> Self {
+    pub fn new(event_type: &str, invoice_id: u64, merchant: &str, data: serde_json::Value) -> Self {
         Self {
             event_type: event_type.to_string(),
             invoice_id,
@@ -124,7 +151,7 @@ struct Inner {
     sink: Option<WebhookSink>,
     enabled: bool,
     queue: Mutex<VecDeque<PendingDelivery>>,
-    dead_letter: Mutex<Vec<PendingDelivery>>,
+    dead_letter: Mutex<VecDeque<PendingDelivery>>,
 }
 
 /// Dispatcher for invoice lifecycle webhook events.
@@ -214,6 +241,10 @@ impl WebhookDispatcher {
     }
 
     /// Number of deliveries currently waiting in the retry queue.
+    ///
+    /// A poisoned queue lock yields `0` deterministically instead of
+    /// panicking; the typed [`WebhookError::LockPoisoned`] condition is
+    /// documented here because the count itself cannot fail the caller.
     pub fn queued(&self) -> usize {
         self.inner
             .queue
@@ -223,6 +254,9 @@ impl WebhookDispatcher {
     }
 
     /// Number of deliveries that exhausted their retries.
+    ///
+    /// A poisoned dead-letter lock yields `0` deterministically instead of
+    /// panicking.
     pub fn dead_lettered(&self) -> usize {
         self.inner
             .dead_letter
@@ -315,12 +349,76 @@ impl WebhookDispatcher {
     }
 }
 
-/// Current unix timestamp in seconds.
-fn now_seconds() -> i64 {
-    SystemTime::now()
+/// Typed domain errors for webhook dispatch configuration and event metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebhookError {
+    /// The elapsed time since the unix epoch cannot be represented as the
+    /// `i64` event timestamp without silent truncation.
+    TimestampOverflow { elapsed_seconds: u64 },
+    /// The system clock reported a time before the unix epoch.
+    TimestampBeforeEpoch,
+    /// A retry configuration environment variable holds an invalid value.
+    InvalidEnv { key: &'static str, value: String },
+    /// Shared dispatcher state could not be locked because a prior panic
+    /// poisoned the mutex.
+    LockPoisoned,
+}
+
+impl std::fmt::Display for WebhookError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WebhookError::TimestampOverflow { elapsed_seconds } => write!(
+                f,
+                "elapsed seconds {elapsed_seconds} exceed the i64 event timestamp range"
+            ),
+            WebhookError::TimestampBeforeEpoch => {
+                write!(f, "system clock is before the unix epoch")
+            }
+            WebhookError::InvalidEnv { key, value } => {
+                write!(f, "invalid value {value:?} for environment variable {key}")
+            }
+            WebhookError::LockPoisoned => write!(f, "webhook dispatcher state lock poisoned"),
+        }
+    }
+}
+
+impl std::error::Error for WebhookError {}
+
+/// Convert elapsed seconds since the unix epoch into the `i64` wire format
+/// used by [`WebhookEvent::created_at`].
+///
+/// Conversion is fallible (`TryFrom`) instead of an unchecked `as` cast: an
+/// elapsed-seconds value wider than `i64::MAX` returns
+/// [`WebhookError::TimestampOverflow`] so accounting timestamps can never be
+/// silently truncated or sign-wrapped.
+pub fn unix_seconds_from_elapsed(elapsed_seconds: u64) -> Result<i64, WebhookError> {
+    i64::try_from(elapsed_seconds).map_err(|_| WebhookError::TimestampOverflow { elapsed_seconds })
+}
+
+/// Compute the unix timestamp (seconds) for `time`.
+///
+/// Fails closed with a typed error when the clock is before the epoch or the
+/// elapsed-seconds value cannot be represented as `i64`.
+pub fn unix_timestamp_at(time: SystemTime) -> Result<i64, WebhookError> {
+    let elapsed = time
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
+        .map_err(|_| WebhookError::TimestampBeforeEpoch)?;
+    unix_seconds_from_elapsed(elapsed.as_secs())
+}
+
+/// Current unix timestamp in seconds.
+///
+/// Happy-path semantics are preserved from the previous implementation: a
+/// clock that cannot produce a representable timestamp yields `0` instead of
+/// panicking, and the typed failure is logged for operators.
+fn now_seconds() -> i64 {
+    match unix_timestamp_at(SystemTime::now()) {
+        Ok(seconds) => seconds,
+        Err(error) => {
+            tracing::warn!(error = %error, "webhook event timestamp unavailable; using 0");
+            0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -349,14 +447,141 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink_seen = Arc::clone(&seen);
         let dispatcher = WebhookDispatcher::with_sink(Arc::new(move |event: WebhookEvent| {
-            sink_seen.lock().unwrap().push(event);
+            // The sink must never panic when the capture lock is unavailable.
+            if let Ok(mut events) = sink_seen.lock() {
+                events.push(event);
+            }
         }));
         dispatcher
             .emit_invoice_event("invoice.paid", 42, "GMERCHANT", serde_json::json!({}))
             .await;
-        let events = seen.lock().unwrap();
+        let events = seen.lock().expect("captured events lock");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].invoice_id, 42);
+    }
+
+    #[test]
+    fn timestamp_conversion_accepts_representable_boundaries() {
+        assert_eq!(unix_seconds_from_elapsed(0), Ok(0));
+        assert_eq!(
+            unix_seconds_from_elapsed(u32::MAX as u64),
+            Ok(u32::MAX as i64)
+        );
+        assert_eq!(
+            unix_seconds_from_elapsed(i64::MAX as u64),
+            Ok(i64::MAX),
+            "i64::MAX seconds must round-trip without truncation"
+        );
+    }
+
+    #[test]
+    fn timestamp_conversion_fails_closed_out_of_range() {
+        assert_eq!(
+            unix_seconds_from_elapsed(i64::MAX as u64 + 1),
+            Err(WebhookError::TimestampOverflow {
+                elapsed_seconds: i64::MAX as u64 + 1
+            }),
+            "one second past i64::MAX must not truncate silently"
+        );
+        assert_eq!(
+            unix_seconds_from_elapsed(u64::MAX),
+            Err(WebhookError::TimestampOverflow {
+                elapsed_seconds: u64::MAX
+            })
+        );
+    }
+
+    #[test]
+    fn timestamp_before_epoch_fails_closed() {
+        let before_epoch = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(1))
+            .expect("one second before the epoch is representable");
+        assert_eq!(
+            unix_timestamp_at(before_epoch),
+            Err(WebhookError::TimestampBeforeEpoch)
+        );
+        // A normal "now" reading must keep producing a representable timestamp.
+        let now = SystemTime::now();
+        assert!(unix_timestamp_at(now).is_ok());
+    }
+
+    /// Serialises tests that mutate the retry-configuration environment.
+    fn env_guard() -> &'static Mutex<()> {
+        static GUARD: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        GUARD.get_or_init(|| Mutex::new(()))
+    }
+
+    fn restore_env(key: &str, value: Option<String>) {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    #[test]
+    fn retry_config_from_env_rejects_invalid_values_with_typed_error() {
+        let _guard = env_guard().lock().expect("env guard");
+        for key in [
+            "WEBHOOK_RETRY_MAX_ATTEMPTS",
+            "WEBHOOK_RETRY_BASE_DELAY_MS",
+            "WEBHOOK_TIMEOUT_MS",
+        ] {
+            for raw in ["not-a-number", "0", "-1", "  "] {
+                let previous = std::env::var(key).ok();
+                std::env::set_var(key, raw);
+                let result = RetryConfig::try_from_env();
+                restore_env(key, previous);
+                assert_eq!(
+                    result,
+                    Err(WebhookError::InvalidEnv {
+                        key,
+                        value: raw.to_string()
+                    }),
+                    "value {raw:?} for {key} must fail closed"
+                );
+                // The lenient production entry point keeps documented defaults.
+                assert_eq!(RetryConfig::from_env(), RetryConfig::default());
+            }
+        }
+    }
+
+    #[test]
+    fn retry_config_try_from_env_honours_valid_values() {
+        let _guard = env_guard().lock().expect("env guard");
+        let previous = std::env::var("WEBHOOK_RETRY_MAX_ATTEMPTS").ok();
+        std::env::set_var("WEBHOOK_RETRY_MAX_ATTEMPTS", "9");
+        let config = RetryConfig::try_from_env();
+        restore_env("WEBHOOK_RETRY_MAX_ATTEMPTS", previous);
+        assert_eq!(config.expect("valid retry configuration").max_attempts, 9);
+    }
+
+    #[tokio::test]
+    async fn poisoned_state_locks_fail_closed_without_panicking() {
+        let dispatcher = WebhookDispatcher::new(RetryConfig::default());
+
+        // Poison the retry-queue mutex by panicking while holding it.
+        let poisoned = WebhookDispatcher::clone(&dispatcher);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _queue = poisoned.inner.queue.lock().expect("queue lock");
+            panic!("simulate panic while holding the webhook queue mutex");
+        }));
+
+        // Observability accessors stay deterministic instead of panicking.
+        assert_eq!(dispatcher.queued(), 0);
+        // Emission on a poisoned queue neither panics nor invents deliveries.
+        dispatcher
+            .emit_invoice_event("invoice.paid", 1, "GMERCHANT", serde_json::json!({}))
+            .await;
+        assert_eq!(dispatcher.queued(), 0);
+
+        // Poison the dead-letter mutex as well.
+        let poisoned = WebhookDispatcher::clone(&dispatcher);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _dead_letter = poisoned.inner.dead_letter.lock().expect("dead-letter lock");
+            panic!("simulate panic while holding the webhook dead-letter mutex");
+        }));
+        assert_eq!(dispatcher.dead_lettered(), 0);
+        assert_eq!(dispatcher.replay_dead_letters(), 0);
     }
 
     #[test]

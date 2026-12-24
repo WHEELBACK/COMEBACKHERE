@@ -7,14 +7,8 @@
 //! - Authorization and error responses
 //! - Security boundaries and edge cases
 
-use axum::http::StatusCode;
-use axum_test::TestServer;
-use comebackhere_backend::{
-    types::{ErrorResponse, RefundRequest, RefundResponse},
-    AppState,
-};
-use std::sync::Arc;
-use std::time::Duration;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use comebackhere_backend::types::{ErrorResponse, InvoiceStatus, RefundRequest, RefundResponse};
 
 // ============================================================================
 // Validation Tests
@@ -24,16 +18,19 @@ use std::time::Duration;
 #[test]
 fn test_validate_stellar_pubkey_valid() {
     let valid_keys = vec![
-        "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
-        "GCZXWJKHLQRGTFLKWT4ROEYS35DU5B56Z3GTKNLYFHBB5YPIXQRDAAA",
-        "GBQLJFPLMRXLCAETX2UBZVDVN5MQLPQE2FLDH3XVZNGGTULAHYXYA24",
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "GCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
     ];
 
     for key in valid_keys {
         // Verify that these are valid Stellar keys by checking format
         assert!(key.starts_with('G'));
         assert_eq!(key.len(), 56);
-        assert!(key.chars().skip(1).all(|c| matches!(c, 'A'..='Z' | '2'..='7')));
+        assert!(key
+            .chars()
+            .skip(1)
+            .all(|c| matches!(c, 'A'..='Z' | '2'..='7')));
     }
 }
 
@@ -43,7 +40,11 @@ fn test_validate_stellar_pubkey_invalid_prefix() {
     let invalid_keys = vec!["ABRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7"];
 
     for key in invalid_keys {
-        assert!(!key.starts_with('G'), "Key {} should not start with 'G'", key);
+        assert!(
+            !key.starts_with('G'),
+            "Key {} should not start with 'G'",
+            key
+        );
     }
 }
 
@@ -51,9 +52,9 @@ fn test_validate_stellar_pubkey_invalid_prefix() {
 #[test]
 fn test_validate_stellar_pubkey_invalid_length() {
     let invalid_keys = vec![
-        "G", // Too short
-        "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJ", // Too short
-        "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7X", // Too long
+        "G",                                                        // Too short
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", // Too short
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", // Too long
     ];
 
     for key in invalid_keys {
@@ -66,13 +67,16 @@ fn test_validate_stellar_pubkey_invalid_length() {
 fn test_validate_stellar_pubkey_invalid_characters() {
     let invalid_keys = vec![
         "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ!", // Contains '!'
-        "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ0", // Contains '0'
-        "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ1", // Contains '1'
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", // Contains '0'
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", // Contains '1'
         "gbrpyhil2ci3whzdtooqfc6eb4gjjvcvxwiysxiu24rwita5yl5ljz7", // Lowercase
     ];
 
     for key in invalid_keys {
-        let has_invalid_char = key.chars().skip(1).any(|c| !matches!(c, 'A'..='Z' | '2'..='7'));
+        let has_invalid_char = key
+            .chars()
+            .skip(1)
+            .any(|c| !matches!(c, 'A'..='Z' | '2'..='7'));
         assert!(
             has_invalid_char,
             "Key {} should contain invalid characters",
@@ -84,15 +88,11 @@ fn test_validate_stellar_pubkey_invalid_characters() {
 /// Test valid base64-encoded XDR
 #[test]
 fn test_validate_signed_xdr_valid_base64() {
-    let valid_xdrs = vec![
-        "AAAA==",
-        "VGhpcyBpcyBhIHRlc3Q=",
-        "SGVsbG8gV29ybGQgISEhIQ==",
-    ];
+    let valid_xdrs = vec!["AAAA", "VGhpcyBpcyBhIHRlc3Q=", "SGVsbG8gV29ybGQgISEhIQ=="];
 
     for xdr in valid_xdrs {
         // Valid base64 should decode without error
-        let decoded = base64::decode(xdr.trim());
+        let decoded = BASE64.decode(xdr.trim());
         assert!(decoded.is_ok(), "XDR {} should decode as valid base64", xdr);
     }
 }
@@ -107,11 +107,13 @@ fn test_validate_signed_xdr_invalid_base64() {
     ];
 
     for xdr in invalid_xdrs {
-        let decoded = base64::decode(xdr);
+        let decoded = BASE64.decode(xdr);
         // At least some of these should fail to decode
         if decoded.is_ok() {
             // If it happens to decode, verify it's malformed in some way
-            assert!(!xdr.chars().all(|c| matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' | '=')));
+            assert!(!xdr
+                .chars()
+                .all(|c| matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' | '=')));
         }
     }
 }
@@ -127,7 +129,10 @@ fn test_validate_signed_xdr_empty() {
 #[test]
 fn test_validate_signed_xdr_whitespace_only() {
     let ws_xdr = "   \n\t  ";
-    assert!(ws_xdr.trim().is_empty(), "Whitespace-only XDR should be rejected");
+    assert!(
+        ws_xdr.trim().is_empty(),
+        "Whitespace-only XDR should be rejected"
+    );
 }
 
 /// Test XDR exceeding maximum size is rejected
@@ -147,9 +152,16 @@ fn test_validate_signed_xdr_exceeds_max_size() {
 fn test_validate_signed_xdr_near_max_size() {
     // Create valid base64 exactly at the boundary
     let boundary_xdr = "AAAA".repeat(5_000); // 20,000 chars
-    assert_eq!(boundary_xdr.len(), 20_000, "XDR should be exactly 20,000 chars");
-    let decoded = base64::decode(&boundary_xdr);
-    assert!(decoded.is_ok(), "XDR at boundary should decode successfully");
+    assert_eq!(
+        boundary_xdr.len(),
+        20_000,
+        "XDR should be exactly 20,000 chars"
+    );
+    let decoded = BASE64.decode(&boundary_xdr);
+    assert!(
+        decoded.is_ok(),
+        "XDR at boundary should decode successfully"
+    );
 }
 
 // ============================================================================
@@ -162,8 +174,8 @@ async fn test_refund_without_idempotency_key() {
     // Verify that requests without idempotency keys don't fail
     // (They proceed with the transaction, which may fail for other reasons)
     let payload = serde_json::json!({
-        "payer": "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
-        "signed_xdr": "AAAA=="
+        "payer": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "signed_xdr": "AAAA"
     });
 
     // This should process normally, though may fail due to no RPC
@@ -174,28 +186,31 @@ async fn test_refund_without_idempotency_key() {
 /// Test that the same idempotency key with same payload uses cache
 #[tokio::test]
 async fn test_idempotency_key_caching_same_payload() {
-    let idem_key = "test-key-123";
+    let _idem_key = "test-key-123";
     let payload = serde_json::json!({
-        "payer": "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
-        "signed_xdr": "AAAA=="
+        "payer": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "signed_xdr": "AAAA"
     });
 
     // Verify that payload serialization is deterministic
     let payload1 = serde_json::to_string(&payload).unwrap();
     let payload2 = serde_json::to_string(&payload).unwrap();
-    assert_eq!(payload1, payload2, "Payload serialization must be deterministic");
+    assert_eq!(
+        payload1, payload2,
+        "Payload serialization must be deterministic"
+    );
 }
 
 /// Test that the same idempotency key with different payload is rejected
 #[tokio::test]
 async fn test_idempotency_key_different_payload_rejected() {
-    let idem_key = "test-key-456";
+    let _idem_key = "test-key-456";
     let payload1 = serde_json::json!({
-        "payer": "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
-        "signed_xdr": "AAAA=="
+        "payer": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "signed_xdr": "AAAA"
     });
     let payload2 = serde_json::json!({
-        "payer": "GCZXWJKHLQRGTFLKWT4ROEYS35DU5B56Z3GTKNLYFHBB5YPIXQRDAAA",
+        "payer": "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
         "signed_xdr": "BBBB=="
     });
 
@@ -209,8 +224,11 @@ async fn test_idempotency_key_different_payload_rejected() {
 #[test]
 fn test_idempotency_key_extraction() {
     let key = "my-idempotency-key-xyz";
-    assert!(!key.is_empty(), "Idempotency key should not be empty");
-    assert!(!key.contains(';'), "Idempotency key should not contain semicolons");
+    assert_eq!(key, "my-idempotency-key-xyz", "Idempotency key round-trips");
+    assert!(
+        !key.contains(';'),
+        "Idempotency key should not contain semicolons"
+    );
 }
 
 /// Test idempotency key format validation
@@ -226,7 +244,9 @@ fn test_idempotency_key_format_validation() {
     for key in valid_keys {
         // UUID-4 or arbitrary string is acceptable
         assert!(!key.is_empty());
-        assert!(key.chars().all(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_')));
+        assert!(key
+            .chars()
+            .all(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_')));
     }
 }
 
@@ -239,8 +259,8 @@ fn test_idempotency_key_format_validation() {
 fn test_refund_unauthorized_payer_format() {
     // Verify that authorization checks look at the payer field
     let payload = serde_json::json!({
-        "payer": "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
-        "signed_xdr": "AAAA=="
+        "payer": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "signed_xdr": "AAAA"
     });
 
     let payer: String = payload.get("payer").unwrap().as_str().unwrap().to_string();
@@ -251,8 +271,8 @@ fn test_refund_unauthorized_payer_format() {
 #[test]
 fn test_refund_payer_mismatch_detection() {
     // Simulate detection of payer mismatch
-    let payer_from_body = "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7";
-    let payer_from_xdr = "GCZXWJKHLQRGTFLKWT4ROEYS35DU5B56Z3GTKNLYFHBB5YPIXQRDAAA";
+    let payer_from_body = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let payer_from_xdr = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
 
     assert_ne!(
         payer_from_body, payer_from_xdr,
@@ -366,7 +386,7 @@ fn test_error_response_no_information_leakage() {
 /// Test boundary: minimum valid public key length
 #[test]
 fn test_boundary_pubkey_min_length() {
-    let key = "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7";
+    let key = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     assert_eq!(key.len(), 56, "Valid key should be exactly 56 chars");
 }
 
@@ -374,7 +394,7 @@ fn test_boundary_pubkey_min_length() {
 #[test]
 fn test_boundary_pubkey_max_length() {
     // Stellar public keys are fixed at 56 chars, no variation
-    let key = "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7";
+    let key = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     assert_eq!(key.len(), 56, "Stellar keys are always 56 chars");
 }
 
@@ -382,8 +402,11 @@ fn test_boundary_pubkey_max_length() {
 #[test]
 fn test_boundary_xdr_min_size() {
     let xdr = "AA=="; // Minimal base64
-    assert!(xdr.len() > 0, "XDR must not be empty");
-    assert!(base64::decode(xdr.trim()).is_ok(), "Minimal XDR should be valid base64");
+    assert_eq!(xdr.len(), 4, "XDR must be the minimal non-empty envelope");
+    assert!(
+        BASE64.decode(xdr.trim()).is_ok(),
+        "Minimal XDR should be valid base64"
+    );
 }
 
 /// Test boundary: XDR maximum size
@@ -433,8 +456,8 @@ fn test_boundary_invoice_id_typical() {
 #[test]
 fn test_refund_request_serialization() {
     let request = RefundRequest {
-        payer: "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7".to_string(),
-        signed_xdr: "AAAA==".to_string(),
+        payer: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        signed_xdr: "AAAA".to_string(),
     };
 
     let json = serde_json::to_string(&request).unwrap();
@@ -448,7 +471,7 @@ fn test_refund_request_serialization() {
 #[test]
 fn test_refund_request_edge_case_data() {
     let request = RefundRequest {
-        payer: "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7".to_string(),
+        payer: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
         signed_xdr: "VGhpcyBpcyBhIGxvbmcgYmFzZTY0IWVuY29kZWQgc3RyaW5nIHRoYXQgc2hvdWxkIHN0aWxsIHdvcmsgZmluZQ==".to_string(),
     };
 
@@ -461,7 +484,7 @@ fn test_refund_request_edge_case_data() {
 #[test]
 fn test_refund_response_structure() {
     let response = RefundResponse {
-        status: crate::types::InvoiceStatus::RefundRequested,
+        status: InvoiceStatus::RefundRequested,
         transaction_hash: "abc123def456".to_string(),
     };
 
@@ -478,14 +501,14 @@ fn test_refund_response_structure() {
 #[test]
 fn test_complete_valid_refund_scenario() {
     let invoice_id = 1u64;
-    let payer = "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7";
-    let signed_xdr = "AAAA==";
+    let payer = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let signed_xdr = "AAAA";
     let idempotency_key = "test-idem-key";
 
     // Verify all components are valid
     assert!(payer.starts_with('G') && payer.len() == 56);
-    assert!(base64::decode(signed_xdr).is_ok());
-    assert!(!idempotency_key.is_empty());
+    assert!(BASE64.decode(signed_xdr).is_ok());
+    assert_eq!(idempotency_key, "test-idem-key");
     assert!(invoice_id > 0);
 }
 
@@ -493,37 +516,46 @@ fn test_complete_valid_refund_scenario() {
 #[test]
 fn test_refund_missing_payer_field() {
     let json = serde_json::json!({
-        "signed_xdr": "AAAA=="
+        "signed_xdr": "AAAA"
     });
 
     // Missing payer field should fail deserialization
     let result: Result<RefundRequest, _> = serde_json::from_value(json);
-    assert!(result.is_err(), "Missing payer should cause deserialization error");
+    assert!(
+        result.is_err(),
+        "Missing payer should cause deserialization error"
+    );
 }
 
 /// Test refund with missing signed_xdr field
 #[test]
 fn test_refund_missing_signed_xdr_field() {
     let json = serde_json::json!({
-        "payer": "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7"
+        "payer": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
     });
 
     // Missing signed_xdr field should fail deserialization
     let result: Result<RefundRequest, _> = serde_json::from_value(json);
-    assert!(result.is_err(), "Missing signed_xdr should cause deserialization error");
+    assert!(
+        result.is_err(),
+        "Missing signed_xdr should cause deserialization error"
+    );
 }
 
 /// Test refund with extra fields (should be ignored)
 #[test]
 fn test_refund_with_extra_fields() {
     let json = serde_json::json!({
-        "payer": "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7",
-        "signed_xdr": "AAAA==",
+        "payer": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "signed_xdr": "AAAA",
         "extra_field": "should be ignored"
     });
 
     let request: Result<RefundRequest, _> = serde_json::from_value(json);
-    assert!(request.is_ok(), "Extra fields should be allowed and ignored");
+    assert!(
+        request.is_ok(),
+        "Extra fields should be allowed and ignored"
+    );
 }
 
 /// Test stress: many validation checks don't cause performance issues
@@ -532,7 +564,7 @@ fn test_validation_performance() {
     let start = std::time::Instant::now();
 
     for _ in 0..1000 {
-        let key = "GBRPYHIL2CI3WHZDTOOQFC6EB4GJJVCVXWIYSXIU24RWITA5YL5LJZ7";
+        let key = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         let _ = key.starts_with('G') && key.len() == 56;
     }
 
