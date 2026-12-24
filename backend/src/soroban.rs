@@ -111,14 +111,23 @@ fn is_transient(err: &anyhow::Error) -> bool {
 }
 
 /// Returns `true` when the failure is transport-level (the endpoint could not
-/// be reached) rather than an RPC-level rejection.
+/// be reached or answered as an unhealthy node) rather than an RPC-level
+/// rejection.
 ///
 /// Only transport failures trigger Soroban RPC failover (issue #970): a
 /// well-formed JSON-RPC error response means the endpoint answered, so the
-/// request must not be replayed against a fallback endpoint.
+/// request must not be replayed against a fallback endpoint. A node that
+/// answers with HTTP 5xx is treated as an unhealthy endpoint (not an
+/// application-level rejection), so failover applies to it as well.
 fn is_transport_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| cause.is::<reqwest::Error>())
+        || err.to_string().contains(RPC_HTTP_FAILURE_PREFIX)
 }
+
+/// Marker embedded in endpoint-level HTTP failures (`rpc_post_to`,
+/// `check_horizon_health`) so they can be recognized as transport-layer
+/// failures for failover decisions.
+const RPC_HTTP_FAILURE_PREFIX: &str = "RPC node returned HTTP";
 
 // ---------------------------------------------------------------------------
 // Retry wrapper
@@ -142,8 +151,7 @@ where
             Ok(val) => return Ok(val),
             Err(err) => {
                 let is_last = attempt == MAX_RETRIES;
-                let will_exceed_budget =
-                    total_waited_ms + delay_ms > MAX_TOTAL_BACKOFF_MS;
+                let will_exceed_budget = total_waited_ms + delay_ms > MAX_TOTAL_BACKOFF_MS;
 
                 if is_last || !is_transient(&err) || will_exceed_budget {
                     return Err(err);
@@ -335,11 +343,7 @@ impl SorobanClient {
     async fn rpc_post_to(&self, endpoint: &str, req: &RpcRequest) -> Result<RpcResponse> {
         let response = with_retry(|| async {
             let client = self.http_client()?;
-            let http_resp = client
-                .post(endpoint)
-                .json(&req)
-                .send()
-                .await?;
+            let http_resp = client.post(endpoint).json(&req).send().await?;
 
             // Treat HTTP 5xx as a transient error so the retry wrapper fires.
             if http_resp.status().is_server_error() {
@@ -397,7 +401,10 @@ impl SorobanClient {
         // through to `parse_invoice_result`, which would otherwise read a
         // missing "map" field as an all-defaulted invoice.
         if let Some(sim_error) = result.get("error").and_then(|e| e.as_str()) {
-            tracing::warn!(error = sim_error, "simulateTransaction reported a simulation error");
+            tracing::warn!(
+                error = sim_error,
+                "simulateTransaction reported a simulation error"
+            );
             return Err(anyhow!("simulation failed: {sim_error}"));
         }
 
@@ -790,10 +797,7 @@ fn build_invoke_xdr(contract_id: &str, function: &str, args_xdr: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        routing::post,
-        Router,
-    };
+    use axum::{routing::post, Router};
     use serde_json::json;
     use std::{
         net::SocketAddr,
@@ -1069,7 +1073,11 @@ mod tests {
         );
 
         let result = client.check_rpc_health().await;
-        assert!(result.is_ok(), "expected success after retries: {:?}", result);
+        assert!(
+            result.is_ok(),
+            "expected success after retries: {:?}",
+            result
+        );
         // Server was hit 3 times: 2 failures + 1 success.
         assert_eq!(counter.load(Ordering::SeqCst), 3);
     }
@@ -1121,7 +1129,11 @@ mod tests {
         );
 
         let result = client.get_invoice(1).await;
-        assert!(result.is_ok(), "expected get_invoice to succeed after retry: {:?}", result);
+        assert!(
+            result.is_ok(),
+            "expected get_invoice to succeed after retry: {:?}",
+            result
+        );
         assert_eq!(counter.load(Ordering::SeqCst), 2); // 1 failure + 1 success
     }
 
@@ -1174,7 +1186,9 @@ mod tests {
             .await
             .expect_err("expected RPC health check to fail gracefully");
         assert!(
-            rpc_err.to_string().contains("Soroban HTTP client unavailable"),
+            rpc_err
+                .to_string()
+                .contains("Soroban HTTP client unavailable"),
             "unexpected error: {rpc_err}"
         );
         assert!(!is_transient(&rpc_err));
@@ -1184,7 +1198,9 @@ mod tests {
             .await
             .expect_err("expected Horizon health check to fail gracefully");
         assert!(
-            horizon_err.to_string().contains("Soroban HTTP client unavailable"),
+            horizon_err
+                .to_string()
+                .contains("Soroban HTTP client unavailable"),
             "unexpected error: {horizon_err}"
         );
     }

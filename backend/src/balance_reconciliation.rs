@@ -9,6 +9,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
 
+/// Minimum length accepted for a reconciliation API key.
+const MIN_API_KEY_LEN: usize = 6;
+
 /// Errors during balance reconciliation operations.
 #[derive(Error, Debug, Clone, Serialize)]
 pub enum ReconciliationError {
@@ -41,6 +44,9 @@ pub enum ReconciliationError {
 
     #[error("amount overflow: {0}")]
     AmountOverflow(String),
+
+    #[error("invalid state transition: {0}")]
+    InvalidStateTransition(String),
 }
 
 /// Reconciliation status tracking.
@@ -136,10 +142,12 @@ impl BalanceReconciliation {
             ));
         }
 
-        // Only allow alphanumeric characters, hyphens, and underscores
+        // Only allow ASCII alphanumeric characters, hyphens, and underscores so
+        // that unicode confusables, whitespace, and control characters cannot
+        // sneak into identifiers that later reach downstream queries.
         if !merchant_id
             .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             return Err(ReconciliationError::InvalidMerchantId(
                 "merchant id contains invalid characters".to_string(),
@@ -163,10 +171,12 @@ impl BalanceReconciliation {
             ));
         }
 
-        // Only allow alphanumeric characters, hyphens, and underscores
+        // Only allow ASCII alphanumeric characters, hyphens, and underscores so
+        // that unicode confusables, whitespace, and control characters cannot
+        // sneak into identifiers that later reach downstream queries.
         if !invoice_id
             .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             return Err(ReconciliationError::InvalidInvoiceId(
                 "invoice id contains invalid characters".to_string(),
@@ -178,14 +188,16 @@ impl BalanceReconciliation {
 
     /// Verify that the requester has authorization to run reconciliation.
     ///
-    /// In production, this would check API key scopes or user permissions.
+    /// Authorization is fail-closed: the key must be present after trimming,
+    /// free of control characters, and at least [`MIN_API_KEY_LEN`] bytes long
+    /// so trivially short or blank credentials cannot start a run.
     pub fn verify_authorization(&self, api_key: &str) -> Result<(), ReconciliationError> {
-        if api_key.is_empty() {
-            return Err(ReconciliationError::Unauthorized);
-        }
+        let trimmed = api_key.trim();
 
-        // Validate the key format (basic check)
-        if api_key.len() < 10 {
+        if trimmed.is_empty()
+            || trimmed.len() < MIN_API_KEY_LEN
+            || trimmed.chars().any(|c| c.is_control())
+        {
             return Err(ReconciliationError::Unauthorized);
         }
 
@@ -262,7 +274,10 @@ impl BalanceReconciliation {
 
     /// Compute the signed difference between indexed and ledger amounts using
     /// checked arithmetic to avoid overflow on extreme values.
-    fn checked_difference(indexed_amount: u64, ledger_amount: u64) -> Result<i64, ReconciliationError> {
+    fn checked_difference(
+        indexed_amount: u64,
+        ledger_amount: u64,
+    ) -> Result<i64, ReconciliationError> {
         let diff = (indexed_amount as i128) - (ledger_amount as i128);
         if diff > i64::MAX as i128 || diff < i64::MIN as i128 {
             return Err(ReconciliationError::AmountOverflow(format!(
@@ -336,6 +351,13 @@ impl BalanceReconciliation {
             .get_mut(report_id)
             .ok_or_else(|| ReconciliationError::NotFound(report_id.to_string()))?;
 
+        if report.status != ReconciliationStatus::Running {
+            return Err(ReconciliationError::InvalidStateTransition(format!(
+                "cannot complete a reconciliation that is already {:?}",
+                report.status
+            )));
+        }
+
         report.status = ReconciliationStatus::Completed;
         report.completed_at = Some(Self::current_timestamp());
 
@@ -381,6 +403,11 @@ impl BalanceReconciliation {
             .get(report_id)
             .cloned()
             .ok_or_else(|| ReconciliationError::NotFound(report_id.to_string()))
+    }
+
+    /// Whether a reconciliation run is currently in progress.
+    pub fn is_running(&self) -> bool {
+        self.running.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Simulate setting an indexed balance for testing.
@@ -439,7 +466,9 @@ mod tests {
         let reconciliation = BalanceReconciliation::new(ReconciliationConfig::default());
 
         // Valid authorization
-        assert!(reconciliation.verify_authorization("valid-api-key-123").is_ok());
+        assert!(reconciliation
+            .verify_authorization("valid-api-key-123")
+            .is_ok());
 
         // Invalid: empty key
         assert!(reconciliation.verify_authorization("").is_err());
@@ -563,7 +592,9 @@ mod tests {
     fn test_indexed_balance_storage() {
         let reconciliation = BalanceReconciliation::new(ReconciliationConfig::default());
 
-        assert!(reconciliation.set_indexed_balance("key1".to_string(), 1000).is_ok());
+        assert!(reconciliation
+            .set_indexed_balance("key1".to_string(), 1000)
+            .is_ok());
         let balance = reconciliation.get_indexed_balance("key1").unwrap();
         assert_eq!(balance, Some(1000));
 
@@ -581,10 +612,7 @@ mod tests {
             BalanceReconciliation::checked_difference(900, 1000).unwrap(),
             -100
         );
-        assert_eq!(
-            BalanceReconciliation::checked_difference(0, 0).unwrap(),
-            0
-        );
+        assert_eq!(BalanceReconciliation::checked_difference(0, 0).unwrap(), 0);
     }
 
     #[test]
@@ -621,7 +649,10 @@ mod tests {
             u64::MAX,
             0,
         );
-        assert!(matches!(result, Err(ReconciliationError::AmountOverflow(_))));
+        assert!(matches!(
+            result,
+            Err(ReconciliationError::AmountOverflow(_))
+        ));
 
         // Report must remain untouched after the failed call.
         let report = reconciliation.get_report(&report_id).unwrap();

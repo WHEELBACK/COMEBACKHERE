@@ -708,7 +708,9 @@ mod tests {
             }));
         }
         for handle in handles {
-            let result = handle.await.expect("task should not panic");
+            let task_result = handle.await;
+            assert!(task_result.is_ok(), "tokio task should not panic");
+            let result = task_result.unwrap();
             assert!(result.is_ok());
         }
         assert!(service.session_count().await <= MAX_SESSION_CACHE_ENTRIES);
@@ -733,7 +735,9 @@ mod tests {
             }));
         }
         for handle in handles {
-            let result = handle.await.expect("task should not panic");
+            let task_result = handle.await;
+            assert!(task_result.is_ok(), "tokio task should not panic");
+            let result = task_result.unwrap();
             // Every result must be a typed AppError, never a panic.
             if let Err(err) = result {
                 assert!(!err.code().is_empty());
@@ -753,7 +757,9 @@ mod tests {
             }));
         }
         for handle in handles {
-            let result = handle.await.expect("task should not panic");
+            let task_result = handle.await;
+            assert!(task_result.is_ok(), "tokio task should not panic");
+            let result = task_result.unwrap();
             let err = result.unwrap_err();
             assert_eq!(err.code(), "database_timeout");
         }

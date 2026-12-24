@@ -154,7 +154,12 @@ impl Bucket {
     ) -> (bool, u64, Duration) {
         self.timestamps.retain(|&t| now.duration_since(t) < window);
 
-        if self.timestamps.len() as u64 >= max {
+        // Use `u64::try_from` to guard against narrowing on platforms where
+        // `usize` is wider than `u64` (hypothetical) or equals it; fail closed
+        // by treating a conversion overflow as a full bucket.
+        let count = u64::try_from(self.timestamps.len()).unwrap_or(u64::MAX);
+
+        if count >= max {
             let retry_after = self.timestamps[0]
                 .checked_add(window)
                 .map(|expiry| expiry.saturating_duration_since(now))
@@ -162,7 +167,8 @@ impl Bucket {
             (false, 0, retry_after)
         } else {
             self.timestamps.push(now);
-            let remaining = max.saturating_sub(self.timestamps.len() as u64);
+            let new_count = u64::try_from(self.timestamps.len()).unwrap_or(u64::MAX);
+            let remaining = max.saturating_sub(new_count);
             (true, remaining, Duration::ZERO)
         }
     }
@@ -284,17 +290,16 @@ where
 
         let now = Instant::now();
         let config = self.config;
-        let (allowed, remaining, retry_after_secs) = match self.store.try_check_and_record(
-            ip,
-            now,
-            config.window,
-            config.max_requests,
-        ) {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                return Box::pin(async move { Ok(build_rate_limit_unavailable_response()) });
-            }
-        };
+        let (allowed, remaining, retry_after_secs) =
+            match self
+                .store
+                .try_check_and_record(ip, now, config.window, config.max_requests)
+            {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    return Box::pin(async move { Ok(build_rate_limit_unavailable_response()) });
+                }
+            };
 
         // Compute the Unix timestamp when the current window resets.
         // We use wall-clock time so the header value is a real Unix timestamp.
@@ -335,7 +340,9 @@ fn extract_ip<B>(req: &Request<B>, trusted_proxies: &TrustedProxies) -> String {
     // Only honour X-Forwarded-For when the direct connection peer is a
     // configured trusted proxy; otherwise an attacker could spoof the header
     // to bypass per-IP rate limiting.
-    let peer_is_trusted = peer_ip.map(|ip| trusted_proxies.is_trusted(ip)).unwrap_or(false);
+    let peer_is_trusted = peer_ip
+        .map(|ip| trusted_proxies.is_trusted(ip))
+        .unwrap_or(false);
 
     if peer_is_trusted {
         if let Some(forwarded) = req
@@ -682,7 +689,14 @@ mod tests {
         // A third request still inside the window fills the bucket → blocked.
         assert!(!bucket.check_and_record(t0 + Duration::from_millis(60), window, 2).0);
 
-        // After t0 + window, the first entries expire, so a slot frees up and
+        // The fourth request exceeds the limit → blocked.
+        assert!(
+            !bucket
+                .check_and_record(t0 + Duration::from_millis(70), window, 3)
+                .0
+        );
+
+        // After t0 + window, the earliest entries expire, slots free up and
         // the rolling window allows the request again.
         assert!(bucket.check_and_record(t0 + Duration::from_millis(150), window, 2).0);
     }
@@ -727,7 +741,10 @@ mod tests {
             .expect("X-RateLimit-Limit header must be present")
             .to_str()
             .expect("must be ASCII");
-        assert_eq!(limit, "5", "X-RateLimit-Limit must equal the configured max");
+        assert_eq!(
+            limit, "5",
+            "X-RateLimit-Limit must equal the configured max"
+        );
     }
 
     #[tokio::test]
@@ -1035,7 +1052,12 @@ mod tests {
         }));
 
         let err = store
-            .try_check_and_record("127.0.0.1".to_string(), Instant::now(), Duration::from_secs(60), 10)
+            .try_check_and_record(
+                "127.0.0.1".to_string(),
+                Instant::now(),
+                Duration::from_secs(60),
+                10,
+            )
             .expect_err("poisoned lock should return typed error instead of panicking");
         assert_eq!(err, RateLimitLockError);
     }
@@ -1057,5 +1079,42 @@ mod tests {
 
         let resp = server.get("/ping").await;
         assert_eq!(resp.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    // ── Boundary tests for usize→u64 cast (#1207) ────────────────────────────
+
+    /// A `max` of zero would block every request; with the guarded cast the
+    /// bucket still behaves predictably (count 0 >= max 0 → blocked).
+    #[test]
+    fn test_bucket_max_zero_blocks_immediately() {
+        let t0 = Instant::now();
+        let (allowed, _, _) = Bucket::new().check_and_record(t0, Duration::from_secs(60), 0);
+        assert!(!allowed, "max=0 must block every request");
+    }
+
+    /// A large `max` matching `u64::MAX` must not overflow; the first request
+    /// should be allowed.
+    #[test]
+    fn test_bucket_max_u64_max_allows_first_request() {
+        let t0 = Instant::now();
+        let (allowed, remaining, _) =
+            Bucket::new().check_and_record(t0, Duration::from_secs(60), u64::MAX);
+        assert!(allowed, "first request must be allowed when max=u64::MAX");
+        assert_eq!(remaining, u64::MAX - 1);
+    }
+
+    /// At the exact boundary (len == max after adding) the next request is
+    /// blocked and `remaining` is 0.
+    #[test]
+    fn test_bucket_at_exact_boundary_blocks_next_request() {
+        let t0 = Instant::now();
+        let mut bucket = Bucket::new();
+        for _ in 0..5 {
+            bucket.check_and_record(t0, Duration::from_secs(60), 5);
+        }
+        let (allowed, remaining, _) =
+            bucket.check_and_record(t0, Duration::from_secs(60), 5);
+        assert!(!allowed, "request at len==max must be blocked");
+        assert_eq!(remaining, 0);
     }
 }
